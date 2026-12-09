@@ -61,7 +61,8 @@ pip install --require-hashes --only-binary :all: -r requirements-dev.lock
 ```
 
 After that, no stage downloads anything, calls Docker, or reaches anything except
-`127.0.0.1`.
+`127.0.0.1`. The stages need the loopback interface to be up. A bare network
+namespace has it down: under `unshare -rn`, run `ip link set lo up` first.
 
 ## Stages
 
