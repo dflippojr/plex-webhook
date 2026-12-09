@@ -1,11 +1,14 @@
 """HTTP surface of plex-webhook. ``create_app`` builds the app; the Service (app.service) is built in its lifespan.
 
 ``app = create_app()`` stays here for ``uvicorn app.main:app``. Importing this module
-reads the environment (app.settings) and opens no file.
+reads the environment (app.settings) and opens no file, except that LIGHT_BACKEND=fake
+reads the devices secrets file to refuse the fake backend beside real devices.
+A light backend that cannot start stops ``uvicorn app.main:app`` with one log line.
 """
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -16,11 +19,11 @@ from fastapi.responses import RedirectResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from prometheus_client import CONTENT_TYPE_LATEST
 
-from app import audit, auth, dispatcher
+from app import audit, auth, dispatcher, lights
 from app.db import STORED_FIELDS, insert_event, list_known_clients, stored_values
 from app.rooms import RoomConfigError, RoomConfigUnavailable
 from app.service import Service
-from app.settings import Settings
+from app.settings import LightBackendError, Settings
 
 # How often stale plays are checked; see PlaybackState.expire_idle_clients.
 EXPIRY_SWEEP_SECONDS = 30
@@ -63,8 +66,15 @@ router = APIRouter()
 
 
 def create_app(settings=None):
-    """The FastAPI app. Settings default to the environment; the Service is built when the app starts."""
+    """The FastAPI app. Settings default to the environment; the Service is built when the app starts.
+
+    Raises LightBackendError when the fake light backend is selected beside real device secrets.
+    """
     settings = Settings.from_env() if settings is None else settings
+    if settings.light_backend == "fake":
+        refusal = lights.fake_backend_refusal(os.environ, settings.devices_secrets_path)
+        if refusal is not None:
+            raise LightBackendError(refusal)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -387,4 +397,13 @@ def _storable(value):
     return True
 
 
-app = create_app()
+def _entry_app():
+    """``create_app()`` for ``uvicorn app.main:app``: a light backend that cannot start logs one line and exits 2."""
+    try:
+        return create_app()
+    except LightBackendError as exc:
+        logger.error("reason=light_backend_refused %s", exc.reason)
+        raise SystemExit(2) from None
+
+
+app = _entry_app()

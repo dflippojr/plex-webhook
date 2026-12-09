@@ -39,6 +39,9 @@ SHUTDOWN_RECORD_SECONDS = 1.0
 # grow the trail unbounded; every denial is still counted in the metric.
 DENIAL_AUDIT_LIMIT, DENIAL_AUDIT_WINDOW = 20, 60.0
 
+# With LIGHT_BACKEND=fake, the fake controller's commands go here, beside the database (DB_PATH).
+FAKE_RECORD_NAME = "fake_light_commands.jsonl"
+
 
 class Service:
     def __init__(self, settings):
@@ -69,7 +72,11 @@ class Service:
         if settings.webhook_token_digest is None:
             logger.warning("reason=webhook_token_unset: POST /webhook accepts any caller that can reach the "
                            "service; set WEBHOOK_TOKEN (see README, Route permissions)")
-        lights.configure(settings.devices_secrets_path, settings.light_read_timeout_s)
+        if settings.light_backend == "fake":
+            logger.warning("reason=fake_light_backend: LIGHT_BACKEND=fake records light commands to %s and sends "
+                           "none (see docs/ui-testing.md)", FAKE_RECORD_NAME)
+        lights.configure(settings.devices_secrets_path, settings.light_read_timeout_s, settings.light_backend,
+                         settings.db_path.parent / FAKE_RECORD_NAME)
         self.registry = RoomRegistry(settings.rooms_config_path)
         self.conn = storage.open_database(settings.db_path)
         self.playback = PlaybackState(self.registry, self.metrics, self.queue, self.records)

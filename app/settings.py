@@ -3,12 +3,34 @@
 ADMIN_API_TOKEN and the device keys (GOVEE_API_KEY, TUYA_ACCESS_ID,
 TUYA_ACCESS_KEY, HASS_URL, HASS_TOKEN) are not here: they are read where they are used, so rotating
 them needs no restart. Reading settings opens no file.
+
+LIGHT_BACKEND selects the light backend: unset or empty uses the real
+controllers, ``fake`` the offline FakeController (app.lights). Any other value
+raises LightBackendError, so a typo never silently picks either one.
 """
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from app import auth
+
+
+class LightBackendError(ValueError):
+    """The light backend cannot start; ``reason`` is a fixed code that never holds a secret value."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def light_backend(environ):
+    """``real`` when LIGHT_BACKEND is unset or empty, ``fake`` for ``fake``; else LightBackendError."""
+    value = environ.get("LIGHT_BACKEND", "")
+    if value == "":
+        return "real"
+    if value == "fake":
+        return "fake"
+    raise LightBackendError("code=unrecognised_value variable=LIGHT_BACKEND")
 
 
 def env_int(environ, name, default):
@@ -43,10 +65,16 @@ class Settings:
     light_read_timeout_s: float = 2.0
     # Digest of WEBHOOK_TOKEN, or None when unset; only the digest is kept.
     webhook_token_digest: bytes | None = None
+    # "real" (the default) or "fake"; see LIGHT_BACKEND above.
+    light_backend: str = "real"
 
     @classmethod
     def from_env(cls, environ=None):
-        """Settings from the environment. Raises auth.WebhookTokenError for an unusable WEBHOOK_TOKEN."""
+        """Settings from the environment.
+
+        Raises auth.WebhookTokenError for an unusable WEBHOOK_TOKEN and LightBackendError for an
+        unrecognised LIGHT_BACKEND.
+        """
         environ = os.environ if environ is None else environ
         defaults = cls()
         return cls(
@@ -58,4 +86,5 @@ class Settings:
             dispatch_queue_limit=env_int(environ, "DISPATCH_QUEUE_LIMIT", defaults.dispatch_queue_limit),
             light_read_timeout_s=_read_timeout(environ),
             webhook_token_digest=auth.webhook_token_digest(environ.get("WEBHOOK_TOKEN", "")),
+            light_backend=light_backend(environ),
         )
