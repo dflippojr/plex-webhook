@@ -32,6 +32,11 @@ happened. Outcomes are transport evidence only, never observed bulb state:
 
 Results carry fixed reason codes, transport names and credential-source kinds
 only. Never put keys, tokens, library responses or exception text in them.
+
+LIGHT_BACKEND=fake (app.settings) swaps every brand for FakeController, an
+offline stand-in for the verify stages in docs/ui-testing.md: it sends nothing,
+opens no socket and records each command it would have sent. Startup refuses it
+while any device key or device secret is loaded (fake_backend_refusal).
 """
 
 import json
@@ -39,6 +44,7 @@ import logging
 import os
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, IPv4Network
@@ -94,10 +100,15 @@ HASS_COMMAND_TIMEOUT_S = 5
 _secrets_cache = None
 
 
-def configure(secrets_path: Path, read_timeout_s: float) -> None:
-    """Apply the service's settings; the device secrets are read again on next use."""
-    global SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache
+def configure(secrets_path: Path, read_timeout_s: float, backend: str = "real", record_path=None) -> None:
+    """Apply the service's settings; the device secrets are read again on next use.
+
+    ``backend="fake"`` routes every brand to a new FakeController that appends its commands to
+    ``record_path`` (when given); anything else restores the real controllers.
+    """
+    global SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache, _fake_controller
     SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache = Path(secrets_path), read_timeout_s, None
+    _fake_controller = FakeController(record_path) if backend == "fake" else None
 
 
 SENT_OUTCOMES = ("command_sent", "request_accepted_by_transport", "unconfirmed")
@@ -886,15 +897,97 @@ class NullController:
         return _fallback_result(_brand_of(light), light, "skipped", "unsupported_brand")
 
 
+class FakeController:
+    """Every brand's stand-in when LIGHT_BACKEND=fake: sends nothing, opens no socket, records each command.
+
+    Each command (action, brand, id, brightness, turn_on) is kept in ``commands``, logged as
+    ``reason=fake_light_command`` and appended as one JSON line to ``record_path`` when set, so a
+    stage in another process can read it back. Lights start on at 100% and follow the commands,
+    so a dim then a restore reads back what it set. Results are ``unconfirmed``: nothing was sent.
+    """
+
+    def __init__(self, record_path=None):
+        self.record_path = Path(record_path) if record_path is not None else None
+        self.commands = []
+        self._states = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(light: dict) -> tuple:
+        return _brand_of(light), str(light.get("id"))
+
+    def read_state(self, light: dict, timeout: float) -> StateReading:
+        with self._lock:
+            on, brightness = self._states.get(self._key(light), (True, 100))
+        return StateReading(True, on, brightness)
+
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
+        brand, level = _brand_of(light), _level(action, brightness)
+        command = {"action": diagnostic_action(action), "brand": brand, "id": light.get("id"),
+                   "brightness": level, "turn_on": bool(turn_on)}
+        with self._lock:
+            on, _ = self._states.get(self._key(light), (True, 100))
+            self._states[self._key(light)] = (on or command["turn_on"], level)
+            self.commands.append(command)
+            self._write(command)
+        logger.info("reason=fake_light_command brand=%s action=%s id=%s brightness=%d turn_on=%s",
+                    brand, command["action"], light.get("id"), level, command["turn_on"])
+        attempt = Attempt("none", "unconfirmed", "result_unconfirmed")
+        return LightResult(brand, light.get("id"), "none", "none", attempt.outcome, attempt.reason, (), (attempt,))
+
+    def _write(self, command: dict) -> None:
+        if self.record_path is None:
+            return
+        try:
+            with self.record_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(command, default=str) + "\n")
+        except OSError:
+            logger.warning("reason=fake_record_failed operation=apply")
+
+
+# Any of these set non-empty means real device credentials are loaded.
+DEVICE_KEY_VARIABLES = ("GOVEE_API_KEY", "TUYA_ACCESS_ID", "TUYA_ACCESS_KEY", "HASS_URL", "HASS_TOKEN")
+
+
+def fake_backend_refusal(environ, secrets_path) -> str | None:
+    """Why the fake backend may not start, as fixed ``code=... variable=...`` text, or None when it may.
+
+    Refused while a device key variable is non-empty, or while the devices secrets file lists a
+    device or cannot be read (fail closed). A missing file, or one without devices, is fine.
+    Names the variable, never its value.
+    """
+    for name in DEVICE_KEY_VARIABLES:
+        if environ.get(name):
+            return f"code=device_key_set variable={name}"
+    path = Path(secrets_path)
+    try:
+        if not path.exists():
+            return None
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return "code=devices_secrets_unreadable variable=DEVICES_SECRETS_PATH"
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        return "code=devices_secrets_unreadable variable=DEVICES_SECRETS_PATH"
+    if data.get("devices"):
+        return "code=devices_secrets_loaded variable=DEVICES_SECRETS_PATH"
+    return None
+
+
 _controllers: dict[str, LightController] = {
     "govee": GoveeController(),
     "tuya": TuyaController(),
     "hass": HassController(),
 }
 _null_controller: LightController = NullController()
+# Set by configure() when LIGHT_BACKEND=fake; then it serves every brand in _controllers.
+_fake_controller: FakeController | None = None
 
 
 def get_controller(brand: str) -> LightController:
+    if _fake_controller is not None and brand in _controllers:
+        return _fake_controller
     return _controllers.get(brand, _null_controller)
 
 
@@ -902,7 +995,10 @@ def prepare(room_lights: list) -> None:
     """Resolve the Govee LAN addresses an action needs with one scan. Never raises.
 
     Optional: read_state and apply_action resolve through the same cache without it.
+    The fake backend has no addresses to resolve, so nothing is scanned.
     """
+    if _fake_controller is not None:
+        return
     try:
         govee = [light for light in room_lights if isinstance(light, dict) and light.get("brand") == "govee"]
         if govee:

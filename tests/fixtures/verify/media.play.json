@@ -1,0 +1,10 @@
+{
+  "event": "media.play",
+  "user": true,
+  "owner": true,
+  "Account": {"id": 1, "thumb": "", "title": "verify-account"},
+  "Server": {"title": "verify-server", "uuid": "verify-server-uuid"},
+  "Player": {"local": true, "publicAddress": "", "title": "Verify Player", "uuid": "verify-player-uuid"},
+  "Metadata": {"librarySectionType": "movie", "ratingKey": "1001", "key": "/library/metadata/1001",
+               "type": "movie", "title": "Verify Film", "year": 2000}
+}

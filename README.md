@@ -667,6 +667,8 @@ its temporary directory. Importing `app.main` opens no file: `create_app()` read
 `DB_PATH` and `ROOMS_CONFIG_PATH` from the environment, and the service opens them
 when it starts (unset, they default to `/data/plex_events.db` and
 `/config/rooms.yaml`, as in the container).
+With `LIGHT_BACKEND=fake`, `create_app()` also reads the devices secrets file, so
+that it can refuse to start next to real devices.
 
 ```bash
 pip install --require-hashes --only-binary :all: -r requirements-dev.lock   # Python 3.12
@@ -681,6 +683,16 @@ other CI job passed; require `gate` on `master`. Agent rules live in
 constrained by `requirements.lock`, so tests use the production dependency
 versions. After changing either requirements input or the base-image digest,
 run `./scripts/lock_requirements.sh` to regenerate both hash locks.
+
+### Offline verify stages
+
+[`docs/ui-testing.md`](docs/ui-testing.md) is the offline verify contract. It
+starts the real service on a temporary data directory with `LIGHT_BACKEND=fake`,
+an opt-in fake light backend that sends nothing and records each command. It then
+posts synthetic Plex payloads and checks the stored events and the recorded light
+commands. It needs no network, no Docker and no device. Leave `LIGHT_BACKEND` unset
+in production. The service refuses to start with `fake` while any device key or
+device secret is loaded.
 
 ## Code analysis
 

@@ -1,0 +1,12 @@
+# Placeholder rooms for the offline verify stages (docs/ui-testing.md). One room,
+# one light of each brand; every value is synthetic. Used with LIGHT_BACKEND=fake only.
+rooms:
+  verify_room:
+    name: Verify Room
+    plex_clients:
+      - title: Verify Player
+        uuid: verify-player-uuid
+    lights:
+      - {brand: govee, id: "verify-govee-1", name: Verify Bulb, model: H0000}
+      - {brand: tuya, id: verify-tuya-1, name: Verify Plug}
+      - {brand: hass, id: light.verify_hub_1, name: Verify Hub Light}
