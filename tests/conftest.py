@@ -12,7 +12,8 @@ import sqlite3
 import pytest
 
 # Device credentials are read where they are used; none may leak in from the host.
-for _name in ("GOVEE_API_KEY", "TUYA_ACCESS_ID", "TUYA_ACCESS_KEY", "HASS_URL", "HASS_TOKEN", "WEBHOOK_TOKEN"):
+for _name in ("GOVEE_API_KEY", "TUYA_ACCESS_ID", "TUYA_ACCESS_KEY", "HASS_URL", "HASS_TOKEN", "WEBHOOK_TOKEN",
+              "LIGHT_BACKEND"):
     os.environ.pop(_name, None)
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -46,6 +47,14 @@ def empty_govee_address_cache(monkeypatch):
     from app import lights
 
     monkeypatch.setattr(lights, "_govee_addresses", {})
+
+
+@pytest.fixture(autouse=True)
+def real_light_backend(monkeypatch):
+    """A test that selected the fake light backend never leaves it selected for the next one."""
+    from app import lights
+
+    monkeypatch.setattr(lights, "_fake_controller", None)
 
 
 ROOMS_YAML = """

@@ -187,7 +187,8 @@ def check_stage():
     check(outcomes == ["unconfirmed"], f"light.result outcomes {outcomes!r}")
     results = query("SELECT COUNT(*) FROM audit_events WHERE action = 'light.result'")[0][0]
     print(f"PASS check: {results} light.result audit rows, all unconfirmed (nothing was sent)")
-    sent = [line for line in server_log().splitlines() if any(f"[{transport}]" in line for transport in ("lan", "local", "cloud", "hub"))]
+    transports = ("[lan]", "[local]", "[cloud]", "[hub]")
+    sent = [line for line in server_log().splitlines() if any(transport in line for transport in transports)]
     check(not sent, f"a real transport logged a command: {sent!r}")
     print("PASS check: no real transport (lan, local, cloud, hub) in the server log")
 
