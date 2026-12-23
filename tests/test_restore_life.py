@@ -10,11 +10,13 @@ import os
 import random
 import sqlite3
 import threading
+from contextlib import closing
 
 import pytest
 
 from app import audit, lights
 from app import service as service_module
+from app.db import RestoreRecords
 from app.dispatcher import PlaybackState
 from conftest import drain, payload
 from conftest import records as audited
@@ -41,6 +43,7 @@ class Lamp:
         self.miss = False  # a command fails and does nothing
         self.lost = False  # a command is accepted and does nothing
         self.refuses = False  # a command works and is reported as failed
+        self.echo = 0.0  # for this long the hub shows a lost command as done
 
     def by_hand(self, **changes):
         """A person's change is reported at once; only our commands' effects report late."""
@@ -76,6 +79,8 @@ class House:
                 lamp.on = True
             lamp.level, lamp.kelvin = brightness, kelvin or lamp.kelvin
             lamp.report_at = self.now + lamp.lag
+        elif lamp.lost and lamp.echo:
+            lamp.reported, lamp.report_at = (True, brightness, kelvin or lamp.kelvin), self.now + lamp.echo
         if lamp.miss or lamp.refuses:
             return lights._fallback_result(light["brand"], light, "failed", "request_failed")
         return lights.LightResult(light["brand"], light["id"], "hub", "environment",
@@ -432,6 +437,248 @@ def test_a_person_who_picks_the_next_dim_level_keeps_it(house, start):
     send(service, "media.play", "Player B")
     send(service, "media.stop", "Player B")
     assert lamp.level == 20 and not records(service)
+
+
+# --- an old record: the clock starts once, and its end is the same for every record --------------------
+
+
+def test_a_lamp_switched_off_in_a_film_is_not_raised_days_later(house, start):
+    """Every play and stop looks at the record again; none of them starts its clock again."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.by_hand(on=False)
+    send(service, "media.stop")
+    for _ in range(3):
+        house.now += 8 * HOUR
+        send(service, "media.play")
+        house.now += 2 * HOUR
+        send(service, "media.stop")
+    lamp.by_hand(on=True)  # a scene, at what happens to be the dim level
+    later(service, house, 5 * 60)
+    assert lamp.level == 20 and not records(service)
+
+
+@pytest.mark.parametrize("hours, level", [(11, 80), (13, 20)])
+def test_a_lamp_that_is_off_gets_its_level_back_for_twelve_hours(house, start, hours, level):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.by_hand(on=False)
+    send(service, "media.stop")
+    later(service, house, hours * HOUR)
+    lamp.by_hand(on=True)
+    later(service, house, 5 * 60)
+    assert lamp.level == level and not records(service)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_lamp_that_was_seen_off_is_left_alone_after_a_long_downtime(house, start, stopped):
+    """Somebody switched it on since, so it is not as the dim left it, even at the dim level."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.by_hand(on=False)
+    send(service, "media.stop")
+    if not stopped:
+        send(service, "media.play")  # its record is that of a dimmed lamp again
+    lamp.by_hand(on=True)
+    house.now += 60 * HOUR
+    service = start()
+    later(service, house, 7 * HOUR)
+    assert lamp.level == 20 and not records(service)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_lamp_that_is_still_dimmed_after_a_long_downtime_is_restored(house, start, stopped):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    if stopped:
+        lamp.miss = True
+        send(service, "media.stop")
+        lamp.miss = False
+    house.now += 60 * HOUR
+    service = start()
+    later(service, house, 5 * 60)
+    assert lamp.level == 80, "lamp left dimmed"
+    assert not records(service)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_level_a_person_set_during_a_long_downtime_stays(house, start, stopped):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    if stopped:
+        lamp.miss = True
+        send(service, "media.stop")
+        lamp.miss = False
+    lamp.by_hand(level=50)
+    house.now += 60 * HOUR
+    service = start()
+    later(service, house, 7 * HOUR)
+    assert lamp.level == 50 and not records(service)
+
+
+def test_a_hub_that_starts_after_the_service_does_not_end_an_old_record_unread(house, start):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    house.now += 60 * HOUR
+    lamp.unreadable = True
+    service = start()
+    later(service, house, 5 * 60)
+    lamp.unreadable = False
+    later(service, house, 15 * 60)
+    assert lamp.level == 80 and not records(service)
+
+
+@pytest.mark.parametrize("trouble, sent", [("miss", 1), ("lost", 1), ("unreadable", 0)])
+def test_an_old_record_ends_after_one_last_restore(house, start, caplog, trouble, sent):
+    send(start(DEN), "media.play")
+    house.now += 60 * HOUR
+    setattr(house.lamps["light.a"], trouble, True)
+    house.commands.clear()
+    service = start()
+    later(service, house, HOUR)
+    assert len(house.commands) == sent and not records(service)
+    assert "reason=restore_gave_up" in caplog.text
+
+
+def test_a_play_on_an_old_record_keeps_the_original_of_a_lamp_that_is_still_dimmed(house, start):
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    house.now += 60 * HOUR
+    service = start()
+    send(service, "media.play")
+    house.now += 2 * HOUR
+    send(service, "media.stop")
+    later(service, house, 60)
+    assert lamp.level == 80 and not records(service)
+
+
+@pytest.mark.parametrize("off_at", ["dim", "restart"])
+def test_a_play_on_an_old_record_takes_the_lamp_as_it_is_now(house, start, off_at):
+    lamp = house.lamps["light.a"]
+    lamp.by_hand(on=off_at != "dim")
+    service = start(DEN)
+    send(service, "media.play")
+    lamp.by_hand(on=False)
+    house.now += 60 * HOUR
+    service = start()
+    if off_at == "restart":  # seen off by a play, days after the dim: nothing to go back to
+        send(service, "media.play")
+        assert service.records.get_restore_record("den", "light.a")["was_off"] is True
+        send(service, "media.stop")
+    lamp.by_hand(on=True, level=60)
+    send(service, "media.play")
+    assert lamp.level == 20
+    send(service, "media.stop")
+    later(service, house, 60)
+    assert lamp.level == 60 and not records(service)
+
+
+# --- a hub that reports a command as done ---------------------------------------------------------------
+
+
+def test_a_reading_right_after_the_restore_does_not_end_the_record(house, start):
+    """The hub shows the new level at once, although the bulb missed the command."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    later(service, house, 60)
+    lamp.lost, lamp.echo = True, 20
+    send(service, "media.stop")
+    house.now += 5
+    send(service, "media.stop")  # looks again: too early to believe
+    assert lamp.level == 20 and records(service)
+    lamp.lost = False
+    later(service, house, 90)
+    assert lamp.level == 80, "lamp left dimmed"
+    assert not records(service)
+
+
+# --- the database at startup ----------------------------------------------------------------------------
+
+
+def failing(monkeypatch, name):
+    def locked(*_, **__):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(RestoreRecords, name, locked)
+
+
+@pytest.mark.parametrize("broken", ["recorded_lights", "automation_owners", "players"])
+def test_a_database_error_at_startup_does_not_lose_the_pending_restores(house, start, monkeypatch, broken):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.miss = True
+    send(service, "media.stop")
+    lamp.miss = False
+    with monkeypatch.context() as patch:
+        failing(patch, broken)
+        service = start()
+    later(service, house, 5 * 60)
+    assert lamp.level == 80, "lamp left dimmed"
+    assert not records(service)
+
+
+def test_players_that_cannot_be_loaded_do_not_hold_back_the_restores(house, start, monkeypatch):
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    failing(monkeypatch, "players")
+    service = start()
+    send(service, "media.stop")
+    assert lamp.level == 80
+    later(service, house, 60)
+    assert not records(service)
+
+
+@pytest.mark.parametrize("event", ["media.stop", "media.play"])
+def test_an_event_before_the_records_could_be_loaded_is_not_lost(house, start, monkeypatch, event):
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    with monkeypatch.context() as patch:
+        failing(patch, "automation_owners")
+        service = start()
+    send(service, event)
+    assert lamp.level == (80 if event == "media.stop" else 20)
+    later(service, house, HOUR)
+    assert lamp.level == (80 if event == "media.stop" else 20)
+    send(service, "media.stop")
+    assert lamp.level == 80
+
+
+def test_a_room_renamed_before_a_start_with_a_database_error_is_still_recognized(house, start, monkeypatch):
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    with monkeypatch.context() as patch:
+        failing(patch, "players")
+        service = start(DEN.replace("den:", "studio:"))
+    later(service, house, 5 * 60)
+    assert lamp.level == 20 and service.records.rooms_with_restore_records() == {"studio"}
+    send(service, "media.stop")
+    assert lamp.level == 80
+
+
+def test_a_file_from_an_earlier_build_without_the_players_table_is_completed(house, start, settings):
+    send(start(DEN), "media.play")
+    with closing(sqlite3.connect(settings.db_path)) as conn, conn:
+        conn.execute("DROP TABLE room_players")
+        conn.execute("PRAGMA user_version = 6")
+    service = start()
+    assert list(service.records.players()) == ["den"]
+    send(service, "media.stop")
+    assert house.lamps["light.a"].level == 80
+
+
+# --- restarts and the expiry -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_restarts_do_not_start_the_expiry_again(house, start, renamed):
+    lamp = house.lamps["light.a"]
+    service = start(DEN)
+    send(service, "media.play")
+    for _ in range(2):
+        later(service, house, 2.5 * HOUR)
+        service = start(DEN.replace("den:", "studio:") if renamed else None)
+    assert lamp.level == 20
+    later(service, house, 1.25 * HOUR)
+    assert lamp.level == 80, "lamp left dimmed"
 
 
 # --- the service's own trouble ---------------------------------------------------------------------
