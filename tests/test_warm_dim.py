@@ -84,11 +84,14 @@ def test_a_colour_picked_by_hand_stays_and_the_brightness_goes_back(den, shows, 
     assert (den.level, den.kelvin) == ((True, 70), expected)
 
 
-def test_a_lamp_changed_by_hand_keeps_its_colour_too(den):
+@pytest.mark.parametrize("shows, expected", [(2200, 4000), (3000, 3000)])
+def test_a_brightness_picked_by_hand_stays_and_the_colour_goes_back(den, shows, expected):
+    """Unless the colour was changed by hand too: then the lamp is left alone altogether."""
     den.send("media.play")
-    den.level = (True, 60)
+    den.level, den.kelvin = (True, 60), shows
     den.send("media.stop")
-    assert (den.level, den.kelvin) == ((True, 60), 2200)
+    assert (den.level, den.kelvin) == ((True, 60), expected)
+    assert den.records.rooms_with_restore_records() == set()
 
 
 def test_an_unreadable_restore_puts_both_back(den, monkeypatch):

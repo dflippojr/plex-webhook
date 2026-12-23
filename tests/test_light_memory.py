@@ -196,6 +196,24 @@ def test_a_lamp_that_was_seen_on_is_still_restored_with_turn_when_the_restore_re
     assert commands("lamp-a")[-1] == ("restore", 60, True)
 
 
+def test_a_failed_read_at_a_redim_does_not_forget_that_the_lamp_was_on(start, unreadable, monkeypatch):
+    """A hub lamp gets no brightness-only command, so forgetting it was on would strand it dimmed."""
+    hub_lamp = "{brand: hass, id: light.synthetic_lamp}"
+    service = start(one_room("den", hub_lamp))
+    set_lamp("light.synthetic_lamp", True, 70, "hass")
+    send(service, "media.play")
+    service.stop()
+    service = start()
+    real = lights.FakeController.apply
+    monkeypatch.setattr(lights.FakeController, "apply", lambda self, action, light, brightness=None, turn_on=True: (
+        real(self, action, light, brightness) if turn_on
+        else lights.skipped_result(light, "brightness_only_unsupported")))
+    unreadable()
+    send(service, "media.play")
+    send(service, "media.stop")
+    assert lamp("light.synthetic_lamp", "hass") == (True, 70), "lamp left dimmed"
+
+
 # --- #212: a reload never strands a dimmed lamp ------------------------------------
 
 
@@ -273,6 +291,38 @@ def test_a_room_removed_while_the_service_was_down_is_restored_at_startup(start)
     drain(service)
     assert lamp("lamp-a") == (True, 100)
     assert service.records.rooms_with_restore_records() == set() and service.playback.pending_rooms == set()
+
+
+MOVED = """
+rooms:
+  attic:
+    plex_clients: [{title: Player B}]
+    lights: [{brand: govee, id: lamp-a}]
+"""
+
+
+def test_a_room_removed_while_the_service_was_down_is_restored_even_if_its_lamp_has_a_new_room(start):
+    """The new room has another player, which may not play for days."""
+    service = start(one_room("den"))
+    send(service, "media.play")
+    service.stop()
+    service = start(MOVED)
+    drain(service)  # the settling, which queues the restore
+    drain(service)
+    assert lamp("lamp-a") == (True, 100), "lamp left dimmed"
+    assert service.records.rooms_with_restore_records() == set()
+
+
+def test_a_removed_rooms_lamp_waits_for_the_film_in_its_new_room(start, rooms_file):
+    service = start(TWO_ROOMS)
+    send(service, "media.play", "Player A")  # its automation dims lamp-b
+    only_a = "rooms:\n  room_a:\n    plex_clients: [{title: Player A}]\n    lights: [{brand: govee, id: lamp-b}]\n"
+    reload(service, rooms_file, only_a)
+    drain(service)
+    assert lamp("lamp-b") == (True, 30)  # Player A still plays, and lamp-b is in its room now
+    send(service, "media.stop", "Player A")
+    assert lamp("lamp-b") == (True, 100)
+    assert service.records.rooms_with_restore_records() == set()
 
 
 def test_a_removed_room_that_is_still_playing_is_restored_when_its_play_expires(start, rooms_file, monkeypatch):
