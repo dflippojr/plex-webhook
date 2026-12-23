@@ -625,6 +625,43 @@ def test_a_lamp_that_was_back_starts_a_new_record(house, start):
     assert lamp.level == 80 and not records(service)
 
 
+@pytest.mark.parametrize("next_play", [False, True])
+def test_a_lamp_switched_off_right_after_it_was_back_is_not_raised_later(house, start, next_play):
+    """It was seen back, so switching it off is a person's change and not the end of a film."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    later(service, house, HOUR)
+    send(service, "media.stop")
+    house.now += 20
+    lamp.by_hand(on=False)
+    if next_play:  # before the sweep looks again
+        send(service, "media.play")
+        assert service.records.get_restore_record("den", "light.a")["was_off"] is True
+        send(service, "media.stop")
+    later(service, house, 8 * HOUR)
+    lamp.by_hand(on=True, level=20)  # a scene
+    later(service, house, 5 * 60)
+    assert lamp.level == 20, "raised out of a scene"
+    assert not records(service)
+
+
+def test_a_lamp_that_turned_out_to_be_dimmed_still_goes_back_after_it_was_off(house, start):
+    """The hub said back at once, but the bulb had missed the command: that sight counts no more."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    later(service, house, 60)
+    lamp.lost, lamp.echo = True, 20
+    send(service, "media.stop")
+    lamp.echo = 0
+    later(service, house, 60)
+    lamp.by_hand(on=False)
+    later(service, house, HOUR)
+    lamp.lost = False
+    lamp.by_hand(on=True)
+    later(service, house, 90)
+    assert lamp.level == 80 and not records(service)
+
+
 def test_a_lamp_dimmed_by_hand_after_a_late_restore_stays_dim(house, start):
     """However long the restore had failed, the lamp is looked at soon after it worked."""
     service, lamp = start(DEN), house.lamps["light.a"]
@@ -771,6 +808,19 @@ def test_restarts_do_not_start_the_expiry_again(house, start, renamed):
     assert lamp.level == 20
     later(service, house, 1.25 * HOUR)
     assert lamp.level == 80, "lamp left dimmed"
+
+
+def test_a_restart_in_an_ordinary_film_leaves_the_lights_dimmed(house, start):
+    """A play knows the film's length, a restart does not: a short idle period would end the film's dim."""
+    lamp = house.lamps["light.a"]
+    service = start("playback_idle_minutes: 60\n" + DEN)
+    send(service, "media.play")
+    later(service, house, 61 * 60)
+    service = start()
+    later(service, house, 2 * HOUR)
+    assert lamp.level == 20, "lights up in the film"
+    later(service, house, HOUR)
+    assert lamp.level == 80 and not records(service)
 
 
 # --- the service's own trouble ---------------------------------------------------------------------
