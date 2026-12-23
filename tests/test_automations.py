@@ -7,7 +7,7 @@ import yaml
 
 from app import db, dispatcher, lights
 from app.rooms import RoomConfigError
-from conftest import active_service, drain, payload
+from conftest import active_service, drain, payload, settled
 from test_action_queue import trail  # noqa: F401 (fixture)
 from test_brightness import FakeController, OFF, on
 
@@ -132,13 +132,15 @@ def test_latest_automation_owns_restore_and_preserves_original_level(world, rest
 
 
 @pytest.mark.parametrize("manual", [on(70), OFF])
-def test_manual_change_blocks_automated_restore(world, manual, restore_records):
+def test_manual_change_blocks_automated_restore(world, manual, restore_records, playback):
     event("a")
+    settled(playback)
     world.state["b"] = manual
     event("a", "media.stop")
     assert world.state["b"] == manual
     assert [command for command in world.commands if command[1] == "b"] == [("dim", "b", 40)]
-    assert restore_records.get_restore_record("b", "b") is None
+    # Off, it is still at the dim level inside: its record waits for it to come on again (#218).
+    assert (restore_records.get_restore_record("b", "b") is None) == manual.on
 
 
 def test_off_light_stays_off(world):

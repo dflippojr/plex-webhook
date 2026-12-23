@@ -6,7 +6,7 @@ import pytest
 
 from app import lights
 from app.rooms import RoomConfigError
-from conftest import drain, payload, post, rows
+from conftest import drain, payload, post, rows, settled
 from test_hass import LIGHT, hub, read, state  # noqa: F401 (hub is a fixture)
 
 ROOMS = """
@@ -29,7 +29,7 @@ def den(rooms_file, make_service, settings):
     fake._kelvins[KEY], fake._states[KEY] = 4000, (True, 70)
 
     class Den:
-        records = service.records
+        records, playback = service.records, service.playback
         commands = fake.commands
 
         def send(self, event):
@@ -69,11 +69,11 @@ def test_a_redim_keeps_the_original_colour(den):
     assert (den.level, den.kelvin) == ((True, 70), 4000)
 
 
-def test_a_lamp_already_at_the_dim_and_restore_level_still_gets_its_colour_back(den):
+def test_a_lamp_already_at_the_dim_level_still_gets_its_colour_back(den):
     den.level = (True, 20)
     den.send("media.play")
     den.send("media.stop")
-    assert (den.level, den.kelvin) == ((True, 100), 4000)  # 20% can't be told from an earlier dim
+    assert (den.level, den.kelvin) == ((True, 20), 4000)
 
 
 @pytest.mark.parametrize("shows, expected", [(2350, 4000), (2351, 2351), (None, None)])
@@ -88,6 +88,7 @@ def test_a_colour_picked_by_hand_stays_and_the_brightness_goes_back(den, shows, 
 def test_a_brightness_picked_by_hand_stays_and_the_colour_goes_back(den, shows, expected):
     """Unless the colour was changed by hand too: then the lamp is left alone altogether."""
     den.send("media.play")
+    settled(den.playback)
     den.level, den.kelvin = (True, 60), shows
     den.send("media.stop")
     assert (den.level, den.kelvin) == ((True, 60), expected)
@@ -96,7 +97,10 @@ def test_a_brightness_picked_by_hand_stays_and_the_colour_goes_back(den, shows, 
 
 def test_an_unreadable_restore_puts_both_back(den, monkeypatch):
     den.send("media.play")
-    monkeypatch.setattr(lights.FakeController, "read_state", lambda *_: lights.StateReading.failed())
+    with monkeypatch.context() as patch:
+        patch.setattr(lights.FakeController, "read_state", lambda *_: lights.StateReading.failed())
+        den.send("media.stop")
+    settled(den.playback)
     den.send("media.stop")
     assert (den.level, den.kelvin) == ((True, 70), 4000)
 

@@ -35,7 +35,7 @@ class Hub:
 
     def __init__(self):
         self.state = {entity: {"state": "on", "brightness": 179} for entity in ENTITIES}  # 179/255 is 70%
-        self.commands, self.reads, self.fail = [], [], None
+        self.commands, self.reads, self.fail, self.fail_commands = [], [], None, None
 
     def get(self, url, *, headers, timeout, allow_redirects):
         assert headers == {"Authorization": f"Bearer {TOKEN}"} and allow_redirects is False
@@ -55,9 +55,9 @@ class Hub:
         assert url == f"{HUB}/api/services/light/turn_on"
         assert headers == {"Authorization": f"Bearer {TOKEN}"} and allow_redirects is False
         self.commands.append((json["entity_id"], json["brightness_pct"]))
-        if self.fail == "exception":
+        if "exception" in (self.fail, self.fail_commands):
             raise requests.ConnectionError(f"POST {url} headers={headers!r} body={json!r} failed")
-        if self.fail == "status":
+        if "status" in (self.fail, self.fail_commands):
             return SimpleNamespace(status_code=500, text=f"error for {TOKEN}")
         self.state[json["entity_id"]] = {"state": "on", "brightness": round(json["brightness_pct"] * 255 / 100)}
         return SimpleNamespace(status_code=200, text="[]")
@@ -149,13 +149,13 @@ def test_hub_token_never_leaves_the_authorization_header(client, hub, caplog):
         responses.append(client.get("/rooms/cinema/lights"))
 
     play_and_stop()                       # reads and accepted commands
-    for fail in ("status", "exception"):  # the hub fails between the dim and its restore: the command fails too
+    for fail in ("status", "exception"):  # a restore is sent only to a light that was read, and then fails
         post(client, payload("media.play", "Synthetic TV", "synthetic-player"))
         drain()
-        hub.fail = fail
+        hub.fail_commands = fail
         responses.append(post(client, payload("media.stop", "Synthetic TV", "synthetic-player")))
         drain()
-        hub.fail = None
+        hub.fail_commands = None
         for light in hub.state.values():  # by hand, since the restore failed
             light["brightness"] = 179
     hub.fail = "status"                   # non-2xx replies whose bodies carry the token

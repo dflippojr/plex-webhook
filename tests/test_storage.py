@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from app import audit, audit_cli, db, storage
+from app.restore_life import Life
 from conftest import payload, records
 
 REPO = Path(__file__).resolve().parent.parent
@@ -218,7 +219,8 @@ def test_append_and_restore_helpers_run_no_ddl(started, monkeypatch):
     restore_records.set_automation_owner("room_b", "room_a")
     assert restore_records.automation_owner("room_b") == "room_a"
     assert restore_records.automation_targets("room_a") == {"room_b"}
-    assert restore_records.automation_sources() == {"room_a"}
+    assert restore_records.automation_owners() == {"room_b": "room_a"}
+    assert restore_records.life("light-1") == Life()
     restore_records.set_automation_owner("room_b", None)
 
     assert any("INSERT INTO audit_events" in statement for statement in statements)
@@ -333,6 +335,7 @@ def test_first_upgrade_starts_on_the_existing_schema_while_a_reader_holds_the_fi
     _legacy_database(path, MASTER_SCHEMA)  # version 0, rollback journal
     with sqlite3.connect(path) as conn:
         storage._create_restore_details(conn)  # everything the pending steps would add is there already
+        storage._create_restore_life(conn)
         before = _snapshot(conn)
     conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
@@ -371,6 +374,7 @@ def test_sync_stays_full_unless_the_file_is_in_wal_on_startup_and_later_connecti
     _legacy_database(path, MASTER_SCHEMA)
     with sqlite3.connect(path) as conn:
         storage._create_restore_details(conn)
+        storage._create_restore_life(conn)
     conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
     later = []

@@ -103,7 +103,9 @@ def _add_column(table, name, definition):
 
 
 def _create_restore_details(conn):
-    """What light_restore_records cannot hold, and each room's player; app.db.RestoreRecords pairs records and details by ``recorded_at``.
+    """What light_restore_records cannot hold, and each room's player.
+
+    app.db.RestoreRecords pairs records and details by ``recorded_at``.
 
     A table of its own, so an earlier release still runs on the file: it inserts
     light_restore_records rows by position, and a details row it left behind matches none of them.
@@ -122,6 +124,22 @@ def _create_restore_details(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS room_players (room TEXT PRIMARY KEY, player TEXT NOT NULL)")
 
 
+def _create_restore_life(conn):
+    """Where each restore record is in its life; app.restore_life has the rule.
+
+    Paired with its record by ``recorded_at`` like light_restore_details, for the same reason.
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS light_restore_life (
+    light_id TEXT PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    restoring_since REAL,
+    restore_sent INTEGER NOT NULL CHECK(restore_sent IN (0, 1)),
+    commanded_at REAL,
+    undelivered INTEGER NOT NULL CHECK(undelivered IN (0, 1)),
+    before TEXT NOT NULL
+)""")
+
+
 # Migration N is MIGRATIONS[N - 1]; a file at user_version N has run 1..N. Never edit
 # or reorder a released step, including the DDL above that step 1 runs: append a new one.
 # Steps 2-4 are the column checks that ran on every open before versioning, so a file
@@ -133,6 +151,7 @@ MIGRATIONS = (
     _add_column("events", "attachments", "TEXT"),
     _add_column("audit_events", "detail", "TEXT"),
     _create_restore_details,
+    _create_restore_life,
 )
 
 

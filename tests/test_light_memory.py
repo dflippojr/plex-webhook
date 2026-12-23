@@ -9,7 +9,7 @@ import threading
 import pytest
 
 from app import lights
-from conftest import drain, payload
+from conftest import drain, payload, settled
 
 TWO_ROOMS = """
 rooms:
@@ -192,13 +192,14 @@ def test_unreadable_lamp_that_was_on_gets_its_level_back_by_brightness_alone(sta
     assert lamp("lamp-a") == (True, 100)
 
 
-def test_a_lamp_that_was_seen_on_is_still_restored_with_turn_when_the_restore_read_fails(start, unreadable):
+def test_a_lamp_that_was_seen_on_gets_the_brightness_alone_when_the_restore_read_fails(start, unreadable):
+    """It may have been switched off by hand since (#218)."""
     service = start(one_room())
     set_lamp("lamp-a", True, 60)
     send(service, "media.play")
     unreadable()
     send(service, "media.stop")
-    assert commands("lamp-a")[-1] == ("restore", 60, True)
+    assert commands("lamp-a")[-1] == ("restore", 60, False)
 
 
 def test_a_failed_read_at_a_redim_does_not_forget_that_the_lamp_was_on(start, unreadable, monkeypatch):
@@ -216,6 +217,9 @@ def test_a_failed_read_at_a_redim_does_not_forget_that_the_lamp_was_on(start, un
     unreadable()
     send(service, "media.play")
     send(service, "media.stop")
+    unreadable(False)
+    settled(service.playback)
+    send(service, "media.stop")  # nothing is sent to it before it can be read again (#218)
     assert lamp("light.synthetic_lamp", "hass") == (True, 70), "lamp left dimmed"
 
 

@@ -4,13 +4,21 @@ A synthetic house behind the fake light backend: lamps that report late, miss co
 read, and a clock the test moves. No device, no socket.
 """
 import dataclasses
+import functools
 import logging
+import os
+import random
 import sqlite3
+import threading
 
 import pytest
 
-from app import lights
+from app import audit, lights
+from app import service as service_module
+from app.dispatcher import PlaybackState
 from conftest import drain, payload
+from conftest import records as audited
+from test_hass import hub  # noqa: F401 (hub is a fixture)
 
 HOUR = 3600
 DEN = "rooms:\n  den:\n    plex_clients: [{title: Player A}]\n    lights: [{brand: hass, id: light.a}]\n"
@@ -28,8 +36,11 @@ class Lamp:
 
     def __init__(self, level=80, on=True, kelvin=None):
         self.level, self.on, self.kelvin = level, on, kelvin
-        self.reported, self.report_at = (on, level, kelvin), 0.0
-        self.lag, self.miss, self.unreadable, self.refuses = 0.0, False, False, False
+        self.reported, self.report_at, self.commanded_at = (on, level, kelvin), 0.0, 0.0
+        self.lag, self.unreadable = 0.0, False
+        self.miss = False  # a command fails and does nothing
+        self.lost = False  # a command is accepted and does nothing
+        self.refuses = False  # a command works and is reported as failed
 
     def by_hand(self, **changes):
         """A person's change is reported at once; only our commands' effects report late."""
@@ -58,7 +69,8 @@ class House:
         if not turn_on and light["brand"] == "hass":
             return lights.skipped_result(light, "brightness_only_unsupported")
         self.commands.append((action, light["id"], brightness))
-        if not lamp.miss:
+        lamp.commanded_at = self.now
+        if not lamp.miss and not lamp.lost:
             if turn_on and not lamp.on:
                 self.switched_on.append(light["id"])
                 lamp.on = True
@@ -81,16 +93,15 @@ def house(monkeypatch):
 
 
 @pytest.fixture
-def start(house, rooms_file, make_service, settings):
+def start(house, rooms_file, make_service, settings, monkeypatch):
     """Start the service on ``text``; calling it again is a restart. Its clocks are the house's."""
+    monkeypatch.setattr(service_module, "PlaybackState", functools.partial(
+        PlaybackState, clock=lambda: house.now, wall=lambda: house.now))
+
     def start(text=None, **changes):
         if text is not None:
             rooms_file.write_text(text, encoding="utf-8")
         service = make_service(dataclasses.replace(settings, **changes))
-        playback = service.playback
-        shift = playback.clock() - house.now
-        playback.clock = playback.wall = lambda: house.now
-        playback._due = {room: (when - shift, full) for room, (when, full) in getattr(playback, "_due", {}).items()}
         settle(service)
         return service
     return start
@@ -104,7 +115,7 @@ def settle(service):
 def send(service, event, player="Player A", media="movie"):
     body = payload(event, player)
     body["Metadata"]["type"] = media
-    service.playback.handle_event(body)
+    service.playback.handle_event(body, service.light_audit_context(audit.correlation_id(), None))
     settle(service)
 
 
@@ -223,6 +234,27 @@ def test_a_lamp_switched_off_by_hand_stays_off_when_the_read_at_the_stop_fails(h
     assert not lamp.on and house.switched_on == [], "restore switched an off lamp on"
 
 
+def test_two_failed_reads_after_a_restart_do_not_switch_on_a_lamp_that_was_switched_off(house, start):
+    """The record still says on, since that is the last anyone saw of the lamp."""
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    lamp.by_hand(on=False)
+    service = start()  # a restart
+    lamp.unreadable = True
+    send(service, "media.play")
+    assert service.records.get_restore_record("den", "light.a")["was_off"] is False
+    send(service, "media.stop")
+    later(service, house, 10 * 60)
+    assert not lamp.on and house.switched_on == [], "restore switched an off lamp on"
+    assert records(service), "the record is kept for a retry"
+    lamp.unreadable = False
+    later(service, house, HOUR)
+    assert not lamp.on and house.switched_on == []
+    lamp.by_hand(on=True)
+    later(service, house, 60)
+    assert lamp.level == 80 and not records(service)
+
+
 def test_a_lamp_that_could_not_be_read_at_the_stop_is_restored_later(house, start):
     service, lamp = start(DEN), house.lamps["light.a"]
     send(service, "media.play")
@@ -306,3 +338,351 @@ def test_retries_end_with_a_log_line(house, start, caplog, trouble):
     house.commands.clear()
     later(service, house, HOUR)
     assert house.commands == []
+
+
+
+def test_a_brightness_picked_right_after_the_dim_stays(house, start):
+    """Too soon to tell it from a light still fading, so it is looked at once more before it is believed."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.by_hand(level=50)
+    send(service, "media.stop")
+    assert lamp.level == 50 and records(service)
+    later(service, house, 60)
+    assert lamp.level == 50 and not records(service)
+
+
+def test_a_light_that_was_still_fading_at_the_stop_is_restored(house, start):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    lamp.lag = 5
+    send(service, "media.play")
+    lamp.reported, lamp.report_at = (True, 55, None), house.now + 5  # on its way from 80 to 20
+    send(service, "media.stop")
+    later(service, house, 90)
+    assert lamp.level == 80 and not records(service)
+
+
+def test_a_second_dim_that_fails_does_not_make_the_first_one_a_persons_change(house, start):
+    service, lamp = start(AUTOMATED), house.lamps["light.a"]
+    send(service, "media.play")  # its automation dims the hall to 40
+    house.now += 60
+    lamp.miss = True
+    send(service, "media.play", "Player B")  # the hall's own play wants 20
+    house.now += 60
+    lamp.miss = False
+    send(service, "media.stop", "Player B")
+    assert lamp.level == 80 and not records(service)
+
+
+# --- rooms that nobody stops ---------------------------------------------------------------------
+
+
+def test_a_room_dimmed_by_an_automation_waits_for_the_room_that_triggered_it(house, start):
+    lamp = house.lamps["light.a"]
+    send(start(AUTOMATED), "media.play")
+    service = start()  # a restart
+    later(service, house, HOUR)
+    send(service, "media.play")
+    later(service, house, 5.5 * HOUR)  # the hall's own expiry would be due, but the film still runs
+    assert lamp.level == 40
+    send(service, "media.stop")
+    assert lamp.level == 80
+
+
+def test_a_target_whose_source_never_plays_again_expires_too(house, start):
+    send(start(AUTOMATED), "media.play")
+    service = start()
+    later(service, house, 7 * HOUR)
+    assert house.lamps["light.a"].level == 80 and not records(service)
+    assert service.records.automation_owners() == {}
+
+
+def test_a_play_that_overtakes_the_expiry_keeps_the_room_dimmed(house, start):
+    lamp = house.lamps["light.a"]
+    send(start(DEN), "media.play")
+    service, release = start(), threading.Event()
+    service.queue.submit(release.wait, 10)
+    house.now += 7 * HOUR
+    service.expire_idle_players()
+    service.playback.handle_event(payload("media.play", "Player A"))
+    release.set()
+    settle(service)
+    assert lamp.level == 20
+    send(service, "media.stop")
+    assert lamp.level == 80
+
+
+def test_an_expiry_leaves_a_room_to_the_playing_room_that_dimmed_it_last(house, start):
+    lamp = house.lamps["light.a"]
+    send(start(AUTOMATED), "media.play", "Player B")  # the hall's own play
+    service = start()  # a restart: the hall gets an expiry
+    later(service, house, 4 * HOUR)
+    send(service, "media.play", "Player A")  # the den's film dims the hall too
+    later(service, house, 3 * HOUR)
+    assert lamp.level == 40
+    send(service, "media.stop", "Player A")
+    assert lamp.level == 80 and not records(service)
+
+
+def test_a_person_who_picks_the_next_dim_level_keeps_it(house, start):
+    service, lamp = start(AUTOMATED), house.lamps["light.a"]
+    send(service, "media.play")  # its automation dims the hall to 40
+    house.now += 60
+    lamp.by_hand(level=20)  # which is what the hall's own play dims to
+    send(service, "media.play", "Player B")
+    send(service, "media.stop", "Player B")
+    assert lamp.level == 20 and not records(service)
+
+
+# --- the service's own trouble ---------------------------------------------------------------------
+
+
+def test_a_restore_that_a_full_queue_dropped_is_run_later(house, start):
+    service, release = start(DEN), threading.Event()
+    send(service, "media.play")
+    service.queue.submit(release.wait, 10)
+    limit, service.queue.limit = service.queue.limit, 1
+    service.playback.handle_event(payload("media.stop", "Player A"))
+    for _ in range(2):
+        service.queue.submit(lambda: None)
+    service.queue.limit = limit
+    release.set()
+    settle(service)
+    assert house.lamps["light.a"].level == 20
+    later(service, house, 60)
+    assert house.lamps["light.a"].level == 80 and not records(service)
+
+
+@pytest.mark.parametrize("broken", ["set_automation_owner", "automation_targets", "recorded_lights"])
+def test_a_database_that_stays_broken_is_given_up_on_with_a_log_line(house, start, monkeypatch, caplog, broken):
+    service = start(AUTOMATED)
+    send(service, "media.play")
+    caplog.set_level(logging.WARNING)
+    with monkeypatch.context() as patch:
+        def locked(*_, **__):
+            raise sqlite3.OperationalError("database is locked")
+        patch.setattr(service.records, broken, locked)
+        send(service, "media.stop")
+        later(service, house, 25 * HOUR)
+    assert "reason=restore_gave_up" in caplog.text
+    for player in ("Player A", "Player B"):  # but a stop still tries
+        send(service, "media.stop", player)
+    assert house.lamps["light.a"].level == 80 and not records(service)
+
+
+def test_a_rename_that_the_database_refuses_still_ends_in_a_restore(house, start, rooms_file, monkeypatch):
+    service = start(DEN)
+    send(service, "media.play")
+    with monkeypatch.context() as patch:
+        def locked(*_):
+            raise sqlite3.OperationalError("database is locked")
+        patch.setattr(service.records, "move_room", locked)
+        reload(service, rooms_file, DEN.replace("den:", "studio:"))
+    later(service, house, 60)
+    assert house.lamps["light.a"].level == 20  # the film still runs
+    send(service, "media.stop")
+    assert house.lamps["light.a"].level == 80 and not records(service)
+
+
+def test_a_backend_that_reports_nothing_ends_no_record_unseen(house, start, monkeypatch):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    with monkeypatch.context() as patch:
+        patch.setattr(lights, "apply_action", lambda *_, **__: None)
+        send(service, "media.stop")
+    assert lamp.level == 20 and records(service)
+    later(service, house, 60)
+    assert lamp.level == 80 and not records(service)
+
+
+def test_a_failed_batch_of_dim_automations_dims_nothing_and_stops_nothing(house, start, monkeypatch, caplog):
+    service = start(AUTOMATED)
+    with monkeypatch.context() as patch:
+        def broken(*_, **__):
+            raise sqlite3.OperationalError("database is locked")
+        patch.setattr(service.playback, "_automation_action", broken)
+        send(service, "media.play")
+    assert "operation=automation" in caplog.text
+    send(service, "media.stop")
+    assert house.lamps["light.a"].level == 80 and house.commands == []
+
+
+def test_a_retry_is_audited_for_the_sweep_that_ran_it(house, start, settings):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.miss = True
+    send(service, "media.stop")
+    lamp.miss = False
+    later(service, house, 90)
+    retried = [r for r in audited(settings.db_path) if r.get("detail", {}).get("on_behalf_of", {}).get("kind") == "playback_expiry"]
+    assert [(r["action"], r["outcome"]) for r in retried] == [
+        ("light.action_queued", "queued"), ("light.decision", "restored"),
+        ("light.result", "request_accepted_by_transport"), ("light.action_summary", "completed_unverified")]
+
+
+def test_a_group_is_neither_dimmed_nor_recorded(house, start, settings, hub):  # noqa: F811
+    group = {"state": "on", "attributes": {"brightness": 128, "entity_id": ["light.x", "light.y"]}}
+    hub.states["light.group"] = 200, group
+    refused = lights.HassController().read_state({"brand": "hass", "id": "light.group"}, 1.5)
+    assert (refused.ok, refused.reason) == (False, "group_unsupported")
+    house.read_state = lambda light, timeout: refused
+    service = start(DEN)
+    send(service, "media.play")
+    send(service, "media.stop")
+    assert house.commands == [] and not records(service)
+    assert ("skipped", "group_unsupported") in [
+        (r["outcome"], r["reason_code"]) for r in audited(settings.db_path) if r["action"] == "light.result"]
+
+
+# --- all of it at random ------------------------------------------------------------------------------
+
+HOUSE = """
+rooms:
+  {den}:
+    dim_color_temp_kelvin: 2200
+    plex_clients: [{{title: {den_player}}}]
+    lights: [{{brand: hass, id: light.a}}{b_in_den}]
+{hall}{automations}
+"""
+HALL = "  hall:\n    plex_clients: [{title: PLAYER}]\n    lights: [{brand: hass, id: light.c}B_IN_HALL]\n"
+LIGHT_B = ", {brand: govee, id: light.b}"
+
+
+def layout(rng):
+    """A rooms file: den or renamed, light.b in either room, hall there or not, the players swapped or not."""
+    den, b_home, swapped = rng.choice(["den", "den", "studio"]), rng.choice(["den", "hall"]), rng.random() < 0.2
+    with_hall = b_home == "hall" or rng.random() < 0.8
+    hall = HALL.replace("PLAYER", "Player A" if swapped else "Player B").replace(
+        "B_IN_HALL", LIGHT_B if b_home == "hall" else "")
+    rule = f"automations:\n  - {{trigger: {{room: {den}, event: dim}}, target_room: hall, action: 40}}"
+    return HOUSE.format(den=den, den_player="Player B" if swapped else "Player A",
+                        b_in_den=LIGHT_B if b_home == "den" else "", hall=hall if with_hall else "",
+                        automations=rule if with_hall and rng.random() < 0.7 else "")
+
+
+class Evening:
+    """Random plays, stops, reloads, restarts, late states, lost commands and people, on one house."""
+
+    def __init__(self, seed, house, start, rooms_file, **settings):
+        self.rng, self.house, self.start, self.rooms_file = random.Random(seed), house, start, rooms_file
+        self.settings, self.log, self.with_database_trouble = settings, [], seed % 2
+        house.lamps.clear()
+        for name in "abc":
+            level = self.rng.choice([80, 90, 63, 20, 23, 10])
+            house.lamps[f"light.{name}"] = Lamp(level, self.rng.random() < 0.75, 4000 if name == "a" else None)
+        # The levels a lamp may end at: more than one only where nobody can know what a person wanted.
+        self.wanted = {light_id: {lamp.level} for light_id, lamp in house.lamps.items()}
+        self.service = start(layout(self.rng), **settings)
+
+    def run(self, steps=40):
+        steps_by_weight = [(self.play, 6), (self.stop, 5), (self.wait, 8), (self.person, 5), (self.trouble, 6),
+                           (self.database_trouble, 2 * self.with_database_trouble), (self.reload, 1), (self.restart, 1)]
+        for step in self.rng.choices(*zip(*steps_by_weight), k=steps):
+            step()
+
+    def play(self):
+        self.say("play", self.rng.choice(["Player A", "Player B"]))
+        send(self.service, "media.play", self.log[-1][1])
+
+    def stop(self):
+        self.say("stop", self.rng.choice(["Player A", "Player B"]))
+        send(self.service, "media.stop", self.log[-1][1])
+
+    def wait(self):
+        self.say("wait", self.rng.choice([1, 5, 10, 25, 40, 120, 600]))
+        later(self.service, self.house, self.log[-1][1])
+
+    def person(self):
+        light_id = self.rng.choice(sorted(self.house.lamps))
+        lamp, level = self.house.lamps[light_id], self.rng.choice([50, 57, 70])
+        if not lamp.on or self.rng.random() < 0.4:
+            self.say("switch", light_id, not lamp.on)
+            lamp.by_hand(on=not lamp.on)
+            return
+        self.say("set", light_id, level)
+        # Right after a command nobody can tell a person's change from a late or fading light. A light that
+        # takes the brightness alone is also restored without a read.
+        known = self.house.now - lamp.commanded_at >= 30 and light_id != "light.b"
+        lamp.by_hand(level=level)
+        self.wanted[light_id] = {level} if known else self.wanted[light_id] | {level}
+
+    def trouble(self):
+        light_id = self.rng.choice(sorted(self.house.lamps))
+        lamp, kind = self.house.lamps[light_id], self.rng.choice(["lag", "miss", "lost", "refuses", "unreadable"])
+        setattr(lamp, kind, self.rng.choice([5, 20]) if kind == "lag" and not lamp.lag else not getattr(lamp, kind))
+        self.say(kind, light_id, getattr(lamp, kind))
+        if kind == "unreadable" and light_id == "light.b":
+            self.wanted[light_id] = self.wanted[light_id] | {100}  # dimmed unread: the room's fallback
+
+    def database_trouble(self):
+        """Half of the restore-record calls fail during the next play, stop, wait or reload."""
+        connect, step = self.service.records._connect, self.rng.choice([self.play, self.stop, self.wait, self.reload])
+        self.say("database trouble")
+
+        def unreliable():
+            if self.rng.random() < 0.5:
+                raise sqlite3.OperationalError("database is locked")
+            return connect()
+
+        self.service.records._connect = unreliable
+        try:
+            step()
+        finally:
+            self.service.records._connect = connect
+        for light_id, lamp in self.house.lamps.items():
+            lamp.commanded_at = self.house.now  # the service may have noted a command that it then never sent
+            if lamp.unreadable:  # dimmed or not, its record may say the room's fallback
+                self.wanted[light_id] = self.wanted[light_id] | {100}
+
+    def reload(self):
+        self.say("reload", layout(self.rng))
+        reload(self.service, self.rooms_file, self.log[-1][1])
+
+    def restart(self):
+        self.say("restart")
+        self.service.stop()
+        self.service = self.start(**self.settings)
+
+    def say(self, *what):
+        self.log.append(what)
+
+    def end(self):
+        """No more trouble, the last stops, and time for every expiry and retry; then all lamps go on."""
+        for lamp in self.house.lamps.values():
+            lamp.lag, lamp.miss, lamp.lost, lamp.refuses, lamp.unreadable = 0, False, False, False, False
+        for player in ("Player A", "Player B"):
+            send(self.service, "media.stop", player)
+        later(self.service, self.house, 7 * HOUR)
+        for lamp in self.house.lamps.values():
+            if not lamp.on:
+                lamp.by_hand(on=True)
+        later(self.service, self.house, 90)
+
+    def story(self):
+        return "\n".join(map(str, self.log))
+
+
+SEEDS = range(int(os.environ.get("RESTORE_LIFE_SEED", 0)),
+              int(os.environ.get("RESTORE_LIFE_SEED", 0)) + int(os.environ.get("RESTORE_LIFE_RUNS", 40)))
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_no_off_light_comes_on_and_every_light_is_back(house, start, rooms_file, seed):
+    evening = Evening(seed, house, start, rooms_file)
+    evening.run()
+    evening.end()
+    assert house.switched_on == [], evening.story()
+    for light_id, lamp in house.lamps.items():
+        assert min(abs(lamp.level - level) for level in evening.wanted[light_id]) <= 5, (
+            f"{light_id} is at {lamp.level}, not {evening.wanted[light_id]}\n{evening.story()}")
+    assert house.lamps["light.a"].kelvin == 4000, evening.story()
+    assert not records(evening.service), evening.story()
+    assert evening.service.metrics.audit_failures._value.get() == 0
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_a_dry_run_of_a_random_evening_sends_nothing(house, start, rooms_file, seed):
+    evening = Evening(seed, house, start, rooms_file, light_dry_run=True)
+    evening.run()
+    evening.end()
+    assert house.commands == [] and not records(evening.service), evening.story()

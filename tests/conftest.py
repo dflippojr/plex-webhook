@@ -291,6 +291,14 @@ def drain(service=None):
     (service or active_service()).queue.drain(timeout=30)
 
 
+def settled(playback):
+    """Time enough has passed since the last command that no light reports an older state any more."""
+    from app.restore_life import SETTLE_SECONDS
+
+    wall = playback.wall
+    playback.wall = lambda: wall() + SETTLE_SECONDS
+
+
 def post(client, body):
     return client.post("/webhook", data={"payload": json.dumps(body)})
 
