@@ -6,7 +6,7 @@ import pytest
 
 from app import lights
 from app.rooms import RoomConfigError
-from conftest import drain, payload, post, rows, settled
+from conftest import drain, looked_again, payload, post, rows, settled
 from test_hass import LIGHT, hub, read, state  # noqa: F401 (hub is a fixture)
 
 ROOMS = """
@@ -92,6 +92,7 @@ def test_a_brightness_picked_by_hand_stays_and_the_colour_goes_back(den, shows, 
     den.level, den.kelvin = (True, 60), shows
     den.send("media.stop")
     assert (den.level, den.kelvin) == ((True, 60), expected)
+    looked_again()
     assert den.records.rooms_with_restore_records() == set()
 
 

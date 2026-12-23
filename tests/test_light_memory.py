@@ -9,7 +9,7 @@ import threading
 import pytest
 
 from app import lights
-from conftest import drain, payload, settled
+from conftest import drain, looked_again, payload, settled
 
 TWO_ROOMS = """
 rooms:
@@ -232,6 +232,7 @@ def test_room_renamed_while_dimmed_is_restored(start, rooms_file):
     reload(service, rooms_file, one_room("theater"))
     send(service, "media.stop")
     assert lamp("lamp-a") == (True, 100), "lamp left dimmed"
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 
@@ -241,6 +242,7 @@ def test_light_removed_while_dimmed_is_restored(start, rooms_file):
     reload(service, rooms_file, one_room("den", LAMP_A))
     send(service, "media.stop")
     assert (lamp("lamp-a"), lamp("lamp-b")) == ((True, 100), (True, 100)), "lamp left dimmed"
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 
@@ -258,6 +260,7 @@ def test_a_dim_still_queued_when_the_room_is_renamed_is_restored_too(start, room
         release.set()
     drain(service)
     assert commands("lamp-a") == [("dim", 20, True), ("restore", 100, True)]
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 
@@ -288,6 +291,7 @@ def test_a_room_renamed_while_the_service_was_down_is_restored(start):
     service = start(one_room("theater"))
     send(service, "media.stop")
     assert lamp("lamp-a") == (True, 100)
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 
@@ -299,6 +303,7 @@ def test_a_room_removed_while_the_service_was_down_is_restored_at_startup(start)
     drain(service)  # the settling, which queues the restore
     drain(service)
     assert lamp("lamp-a") == (True, 100)
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set() and service.playback.pending_rooms == set()
 
 
@@ -319,6 +324,7 @@ def test_a_room_removed_while_the_service_was_down_is_restored_even_if_its_lamp_
     drain(service)  # the settling, which queues the restore
     drain(service)
     assert lamp("lamp-a") == (True, 100), "lamp left dimmed"
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 
@@ -331,6 +337,7 @@ def test_a_removed_rooms_lamp_waits_for_the_film_in_its_new_room(start, rooms_fi
     assert lamp("lamp-b") == (True, 30)  # Player A still plays, and lamp-b is in its room now
     send(service, "media.stop", "Player A")
     assert lamp("lamp-b") == (True, 100)
+    looked_again(service)
     assert service.records.rooms_with_restore_records() == set()
 
 

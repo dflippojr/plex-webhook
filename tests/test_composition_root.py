@@ -78,7 +78,7 @@ def test_unreadable_restore_records_leave_no_pending_rooms_and_startup_continues
     monkeypatch.setattr(playback.records, "recorded_lights", unavailable)
     playback.load_pending_rooms()
     assert playback.pending_rooms == set()
-    assert "reason=restore_records_unavailable operation=load_pending" in caplog.text
+    assert "reason=restore_records_unavailable operation=load_records" in caplog.text
 
 
 def test_stopping_a_service_twice_is_harmless(make_service):

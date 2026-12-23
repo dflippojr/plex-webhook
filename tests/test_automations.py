@@ -7,7 +7,7 @@ import yaml
 
 from app import db, dispatcher, lights
 from app.rooms import RoomConfigError
-from conftest import active_service, drain, payload, settled
+from conftest import active_service, drain, looked_again, payload, settled
 from test_action_queue import trail  # noqa: F401 (fixture)
 from test_brightness import FakeController, OFF, on
 
@@ -48,6 +48,7 @@ def test_dim_then_source_restore_restores_target(world, restore_event, restore_r
     event("a", restore_event)
     assert world.commands[-2:] == [("restore", "a", 80), ("restore", "b", 80)]
     assert restore_records.automation_targets("a") == set()
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
 
@@ -83,6 +84,7 @@ def test_older_source_explicit_restore_cannot_undo_newer_automation(world, resto
     event("c", "media.stop")
     assert world.state["b"].brightness == 80
     assert restore_records.automation_targets("c") == set()
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
 

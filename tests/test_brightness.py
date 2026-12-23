@@ -10,7 +10,7 @@ import requests
 
 from app import audit, db, dispatcher, lights
 from app.rooms import RoomConfigError, RoomRegistry
-from conftest import drain, payload
+from conftest import drain, looked_again, payload
 
 ROOM = "den"
 YAML = """
@@ -104,6 +104,7 @@ def test_on_light_dims_then_restores_its_own_read_value(world, restore_records):
     world.stop()
     assert world.fake.commands == [("restore", "g1", 60), ("restore", "t1", 35)]
     assert [(t, o) for t, o, _, _ in world.decisions() if o == "restored"] == [("g1", "restored"), ("t1", "restored")]
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
 
@@ -149,6 +150,7 @@ def test_restore_failing_mid_loop_keeps_every_record_and_sends_nothing(world, re
     monkeypatch.setattr(restore_records, "get_restore_record", real)
     playback.apply(ROOM, "restore", None, world.context, None, registry.settings_for(ROOM))  # the retry
     assert world.fake.commands == [("restore", "g1", 80), ("restore", "t1", 70)]
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
 

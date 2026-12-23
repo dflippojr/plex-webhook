@@ -1,5 +1,6 @@
 import json
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from app import storage
@@ -145,19 +146,28 @@ class RestoreRecords:
             conn.execute("INSERT INTO light_restore_details (room, light_id, recorded_at, state_known, "
                          "restore_kelvin, dim_kelvin, light) VALUES (?, ?, ?, ?, ?, ?, ?)",
                          (room, light_id, now, 0 if was_off is None else 1, restore_kelvin, dim_kelvin, config))
-            conn.execute("INSERT INTO light_restore_life VALUES (?, ?, ?, ?, ?, ?, ?)",
+            conn.execute("INSERT INTO light_restore_life (light_id, recorded_at, restoring_since, restore_sent, "
+                         "commanded_at, undelivered, before, dimmed_at, off_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (light_id, now, life.restoring_since, int(life.restore_sent), life.commanded_at,
-                          int(life.undelivered), json.dumps(life.before)))
+                          int(life.undelivered), json.dumps(life.before), life.dimmed_at, life.off_since))
 
     def life(self, light_id):
-        """Where the light's record is in its life (app.restore_life); one from an earlier release is dimmed."""
+        """Where the light's record is in its life (app.restore_life).
+
+        One from an earlier release is dimmed, and as old as its row.
+        """
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT l.restoring_since, l.restore_sent, l.commanded_at, l.undelivered, l.before "
-                               f"FROM {_RECORDS} WHERE r.light_id = ? AND l.light_id IS NOT NULL", (light_id,)).fetchone()
+            row = conn.execute("SELECT l.restoring_since, l.restore_sent, l.commanded_at, l.undelivered, l.before, "
+                               "l.dimmed_at, l.off_since, r.recorded_at, r.was_off "
+                               f"FROM {_RECORDS} WHERE r.light_id = ?", (light_id,)).fetchone()
         if row is None:
             return Life()
-        since, sent, commanded_at, undelivered, before = row
-        return Life(since, bool(sent), commanded_at, bool(undelivered), tuple(tuple(state) for state in json.loads(before)))
+        since, sent, commanded_at, undelivered, before, dimmed_at, off_since, recorded_at, was_off = row
+        if dimmed_at is None:
+            dimmed_at = datetime.fromisoformat(recorded_at).timestamp()
+            off_since = dimmed_at if was_off else off_since
+        return Life(since, bool(sent), commanded_at, bool(undelivered),
+                    tuple(tuple(state) for state in json.loads(before or "[]")), dimmed_at, off_since)
 
     def set_commanded(self, light_ids, at, undelivered=()):
         """The commands for these lights ended at ``at``; those in ``undelivered`` are known to have failed."""
@@ -174,6 +184,18 @@ class RestoreRecords:
     def _delete(conn, light_id):
         for table in _RECORD_TABLES:
             conn.execute(f"DELETE FROM {table} WHERE light_id = ?", (light_id,))
+
+    def dim_times(self):
+        """room -> when the latest dim of a light recorded under it was sent, in wall-clock seconds."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT r.room, l.commanded_at, l.dimmed_at, r.recorded_at "
+                                f"FROM {_RECORDS}").fetchall()
+        times = {}
+        for room, commanded_at, dimmed_at, recorded_at in rows:
+            at = next((at for at in (commanded_at, dimmed_at) if at is not None), None)
+            at = datetime.fromisoformat(recorded_at).timestamp() if at is None else at
+            times[room] = max(at, times.get(room, at))
+        return times
 
     def recorded_lights(self, restoring=None):
         """room -> the lights recorded under it, as configured when they were dimmed.

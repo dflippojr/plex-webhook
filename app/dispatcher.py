@@ -183,33 +183,61 @@ class PlaybackState:
         self._expiries: dict[str, tuple[float, bool]] = {}
         # What is being tried again after such an error -> (clock time of its first failure, last wait).
         self._failures: dict[tuple, tuple[float, float]] = {}
+        # What a restart left in the database and could not be read yet: "records", "players".
+        self._unloaded: set[str] = set()
         # light id -> (clock time to look again whether its restore arrived, the wait until then if it failed).
         self._retries: dict[str, tuple[float, float]] = {}
         # Webhook handling and the expiry sweep both change player state.
         self._lock = threading.RLock()
 
     def load_pending_rooms(self):
-        """Rooms whose restore records or automation ownership survived a restart.
+        """What survived a restart: pending restores with their automation ownership, and each room's player.
 
-        Nobody plays yet, so each one gets an expiry, as a play would have. A room that an automation
-        dimmed is restored with the room that triggered it.
+        What cannot be read now is read by a later sweep. The players only serve to recognize a renamed
+        room, so they never hold back the restores.
         """
-        try:
-            dimmed = self.records.recorded_lights(restoring=False).keys()
-            owners = self.records.automation_owners()
-            restoring = self.records.recorded_lights(restoring=True)
-            self._players = self.records.players()
-        except Exception:
-            logger.warning("reason=restore_records_unavailable operation=load_pending")
-            return
-        now = self.clock()
+        self._unloaded = {"records", "players"}
+        self._load()
+
+    def _load(self):
+        """Read what is still unread; True when that was all of it."""
+        for part, read in (("records", self._load_records), ("players", self._load_players)):
+            if part in self._unloaded:
+                try:
+                    read()
+                    self._unloaded.discard(part)
+                except Exception:
+                    logger.warning("reason=restore_records_unavailable operation=load_%s", part)
+        return not self._unloaded
+
+    def _load_players(self):
+        self._players = self.records.players()
+
+    def _load_records(self):
+        """Give each room that was dimmed an expiry, as its play had, counted from the dim: a restart does not
+        start it again. A room that an automation dimmed is restored with the room that triggered it."""
+        dimmed = self.records.recorded_lights(restoring=False).keys()
+        restoring = self.records.recorded_lights(restoring=True)
+        owners, dim_times = self.records.automation_owners(), self.records.dim_times()
         sources = set(owners.values())
-        self.pending_rooms.update(dimmed | sources)
-        for room_key in dimmed - owners.keys() | sources:
-            # Automations run only for a room known to have been playing: one that is only a source may
-            # have triggered on a restore, long ago.
-            self._expiries[room_key] = now + self.registry.playback_idle_seconds(), room_key in dimmed
-        self._retries.update((light["id"], (now, 0)) for found in restoring.values() for light in found)
+        with self._lock:
+            now, wall, idle = self.clock(), self.wall(), self.registry.playback_idle_seconds()
+            self.pending_rooms.update(dimmed | sources)
+            for room_key in dimmed - owners.keys() | sources:
+                if self.active_clients.get(room_key):  # it began to play before this could be read
+                    continue
+                dimmed_by_it = [room_key, *(target for target, source in owners.items() if source == room_key)]
+                last_dim = max((dim_times[room] for room in dimmed_by_it if room in dim_times), default=wall)
+                # Automations run only for a room known to have been playing: one that is only a source may
+                # have triggered on a restore, long ago.
+                self._expiries.setdefault(room_key, (now + min(max(last_dim + idle - wall, 0), idle), room_key in dimmed))
+            for light in (light for found in restoring.values() for light in found):
+                self._retries.setdefault(light["id"], (now, 0))
+
+    def _load_again(self, context_factory):
+        if self._load() and self.registry.load_outcome == "activated":
+            with self._lock:
+                self._settle_missing_rooms(context_factory)
 
     def init_room_gauges(self, context_factory: Callable | None = None):
         """Follow a (re)loaded rooms file: settle the rooms it no longer has, and export every configured room.
@@ -220,7 +248,8 @@ class PlaybackState:
         """
         gauge = self.metrics.room_active_sessions
         with self._lock:
-            if self.registry.load_outcome == "activated":  # else nothing says which rooms still exist
+            # Else nothing says which rooms still exist, or which ones there were: _load_again does it then.
+            if self.registry.load_outcome == "activated" and not self._unloaded:
                 self._settle_missing_rooms(context_factory)
             rooms = self.registry.rooms
             exported = {sample.labels["room"] for metric in gauge.collect() for sample in metric.samples}
@@ -258,6 +287,7 @@ class PlaybackState:
                 continue
             was_pending = room_key in self.pending_rooms
             self.active_clients.pop(room_key, None)
+            expiries = [due for due in (self._expiries.get(room_key), self._expiries.get(heir)) if due]
             unlisted_uuid = self._end_play(room_key)
             if heir is None:
                 work = (self._restore_unplayed, room_key, context, True)
@@ -270,7 +300,7 @@ class PlaybackState:
                 if active or was_pending:
                     self.pending_rooms.add(heir)
                     if not self.active_clients.get(heir):
-                        self._expiries[heir] = self.clock() + registry.playback_idle_seconds(), True
+                        self._expiries[heir] = min(expiries, default=(self.clock() + registry.playback_idle_seconds(), True))
             # On the worker, so it follows every dim that was queued under the old key. No queue key:
             # a second reload must not replace the first one's move.
             self.queue.submit(*work, on_drop=lambda reason, deadline=None, room=room_key: self._restore_dropped(room, reason))
@@ -379,6 +409,8 @@ class PlaybackState:
                     self.queue.submit(self._restore_unplayed, room_key, context_factory() if context_factory else None,
                                       entries, on_drop=lambda reason, deadline=None, room=room_key:
                                       self._restore_dropped(room, reason))
+            if self._unloaded:
+                self.queue.submit(self._load_again, context_factory, key=("load",), evict=False)
             if any(due <= now for due, _ in self._retries.values()):
                 self._submit_retry(context_factory() if context_factory else None)
 
@@ -463,8 +495,8 @@ class PlaybackState:
                 self._expiries.pop(room_key, None)
                 self.dispatch_lifecycle(room_key, "dim", audit_context)
             elif (was_active and not is_active) or (not was_active and event in DEACTIVATE_EVENTS
-                                                     and room_key in self.pending_rooms):
-                # The second case: a restart lost the player state but the dim's records survived.
+                                                     and (room_key in self.pending_rooms or "records" in self._unloaded)):
+                # The second case: a restart lost the player state but the dim's records survived, or may have.
                 self._end_play(room_key)
                 self.dispatch_lifecycle(room_key, "restore", audit_context)
             elif not was_active and event in DEACTIVATE_EVENTS and self._retries:
@@ -655,6 +687,8 @@ class PlaybackState:
         for light in room_lights:
             light_id = _text(light.get("id"))
             existing, life = records.get_restore_record(room_key, light_id), records.life(light_id)
+            if life.off_since is not None and restore_life.time_is_up(life, now):
+                existing, life = None, Life()  # it ended (app.restore_life), so the light is what it is now
             if existing and existing["was_off"]:
                 self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
@@ -664,12 +698,15 @@ class PlaybackState:
                 results.append(lights.skipped_result(light, reading.reason))
                 continue
             if reading.ok and not reading.on:
-                if existing:  # switched off by hand since the last dim: keep what it was, but it may stay off
-                    self._remember(room_key, light, None, existing, replace(life, restoring_since=None))
+                # Switched off by hand since the last dim: keep what it was, but it may stay off.
+                if existing and not restore_life.time_is_up(life, now):
+                    self._remember(room_key, light, None, existing,
+                                   replace(restore_life.seen(life, OFF, now), restoring_since=None))
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "turned_off", settings,
                                  existing["restore_percent"])
                 else:
-                    records.put_restore_record(room_key, light_id, True, None, dim, light=light)
+                    records.put_restore_record(room_key, light_id, True, None, dim, light=light,
+                                               life=Life(dimmed_at=now, off_since=now))
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
                 continue
@@ -678,6 +715,9 @@ class PlaybackState:
             # A colour the dim set is no person's: it still goes back to the earlier original.
             kept = existing if standing != CHANGED else None
             before = existing if kept or existing and restore_life.colour_is_ours(existing, life, reading) else {}
+            # A light that was back, or changed, is dimmed anew; else the record is as old as its first dim.
+            back = standing == BACK and not life.unsettled(now)
+            dimmed_at = life.dimmed_at if kept and not back else now
             # None: not known to be on. A failed read does not undo that an earlier dim saw it on.
             was_off = False if reading.ok else existing and existing["was_off"]
             seen = reading
@@ -703,7 +743,8 @@ class PlaybackState:
             earlier[light_id] = light, was_off, existing, life
             if kept or restore != dim or colour["restore_kelvin"] is not None:
                 self._remember(room_key, light, was_off, {**record, **colour},
-                               restore_life.commanded(existing, life, reading, now))
+                               replace(restore_life.commanded(existing, restore_life.seen(life, standing, now), reading, now),
+                                       dimmed_at=dimmed_at))
             elif existing:
                 records.delete_restore_record(room_key, light_id)
             self._decide(context, room_key, light, "dim", action_id, decision, reason, settings, restore,
@@ -733,8 +774,8 @@ class PlaybackState:
     def _restore(self, room_key, room_lights, settings, context, action_id, retry=False):
         """Put each recorded light back unless it was off, or changed by hand while dimmed.
 
-        A record ends here only when a reading shows its light back, or changed by a person
-        (app.restore_life); until then the sweep looks again. With ``retry`` this is that second look: it
+        A record ends here only when a reading shows its light back, or changed by a person, or when it is
+        too old (app.restore_life); until then the sweep looks again. With ``retry`` this is that second look: it
         takes the lights it is given, and reports only those it sends a command to.
 
         Lights recorded under the room that a reload has since taken out of it are restored too. One whose
@@ -787,7 +828,8 @@ class PlaybackState:
         if not record["was_off"]:
             look.reading = lights.read_state(light)
             look.standing = restore_life.standing(record, life, look.reading, now)
-        standing, first = look.standing, life.restoring_since is None
+        standing, first, stored = look.standing, life.restoring_since is None, life
+        life = restore_life.seen(life, standing, now)
         look.colour = record.get("restore_kelvin") is not None and (
             standing in (UNREAD, LATE) or restore_life.colour_is_ours(record, life, look.reading))
         look.decision, look.reason, look.send, look.skipped = {
@@ -804,12 +846,12 @@ class PlaybackState:
             CHANGED: ("restored" if look.colour else "skipped_manual_change", "brightness_changed", look.colour,
                       "manual_change"),
         }[standing]
-        look.ends = not look.send and standing in (None, BACK, CHANGED)
-        since = life.restoring_since if retry else now
-        if retry and not look.ends and now - since > restore_life.RESTORE_LIMIT_SECONDS:
-            logger.warning("room=%s reason=restore_gave_up id=%s state=%s", room_key, light_id, standing)
-            look.ends, look.send = True, False
-        look.store = look.send or first and not look.ends
+        # Too soon after a command, a hub may show what it was told and not what the light did.
+        look.ends = not look.send and (standing in (None, CHANGED) or standing == BACK and not life.unsettled(now))
+        if standing in (OFF, DIMMED, CHANGED, UNREAD) and restore_life.time_is_up(stored, now):
+            self._look_at_old(look, room_key, stored, retry)
+        look.store = not look.ends and (look.send or first or life != stored)
+        since = now if first else life.restoring_since
         look.untouched = look.life = replace(life, restoring_since=since)
         if look.send:
             if standing == CHANGED:
@@ -817,6 +859,22 @@ class PlaybackState:
                 look.record = record = {**record, "restore_percent": level, "dim_percent": level}
             look.life = restore_life.commanded(record, life, look.reading, now, since)
         return look
+
+    def _look_at_old(self, look, room_key, life, retry):
+        """The record's time is up: one last restore for a light that is as the dim left it, then it ends."""
+        if look.standing == UNREAD:  # the hub may have started with us, so it gets some minutes to answer
+            wait = self._retries.get(look.light_id, (0, 0))[1] if retry else 0
+            if wait < restore_life.RETRY_MAX_SECONDS:
+                return
+        elif look.standing == DIMMED and life.off_since is None and not (retry and restore_life.last_restore_sent(life)):
+            return
+        if look.standing == DIMMED and life.off_since is not None:  # somebody switched it on again since
+            look.decision, look.reason, look.skipped = "skipped_manual_change", "turned_off", "manual_change"
+        elif look.standing == CHANGED:
+            look.decision, look.colour = "skipped_manual_change", False
+        else:
+            logger.warning("room=%s reason=restore_gave_up id=%s state=%s", room_key, look.light_id, look.standing)
+        look.ends, look.send = True, False
 
     @staticmethod
     def _send_restores(sends):
@@ -831,7 +889,7 @@ class PlaybackState:
         return applied + blind_applied if isinstance(applied, list) and isinstance(blind_applied, list) else None
 
     def _confirm(self, room_key, sends, applied):
-        """Store how the commands went, and end the record of each light that already answers as back."""
+        """Store how the commands went. Whether they arrived is for a later look to say."""
         now, results = self.wall(), {result.target_id: result for result in applied}
         self.records.set_commanded([look.light_id for look in sends], now, {
             light_id for light_id, result in results.items() if result.outcome == "failed"
@@ -842,8 +900,6 @@ class PlaybackState:
                 self._remember(room_key, look.light, look.record["was_off"], look.record, look.untouched)
             elif reason == "unsupported_brand":  # never dimmed either, so there is nothing to wait for
                 look.ends = True
-            elif look.standing in (DIMMED, CHANGED):  # it showed the dim, so showing the original is news
-                look.ends = restore_life.standing(look.record, look.life, lights.read_state(look.light), now) == BACK
 
     def _schedule_retries(self, known, postponed, retry):
         """Look again at every light whose record did not end; ever later while its commands or reads fail."""

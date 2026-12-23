@@ -120,6 +120,10 @@ def _create_restore_details(conn):
     light TEXT NOT NULL,
     PRIMARY KEY (room, light_id)
 )""")
+    _create_room_players(conn)
+
+
+def _create_room_players(conn):
     # Each room's player as of the last valid rooms file, so a restart recognizes a renamed room.
     conn.execute("CREATE TABLE IF NOT EXISTS room_players (room TEXT PRIMARY KEY, player TEXT NOT NULL)")
 
@@ -140,6 +144,13 @@ def _create_restore_life(conn):
 )""")
 
 
+def _complete_restore_life(conn):
+    """When each record's clocks started, and the room_players table a file from an early build of step 5 lacks."""
+    _add_column("light_restore_life", "dimmed_at", "REAL")(conn)
+    _add_column("light_restore_life", "off_since", "REAL")(conn)
+    _create_room_players(conn)
+
+
 # Migration N is MIGRATIONS[N - 1]; a file at user_version N has run 1..N. Never edit
 # or reorder a released step, including the DDL above that step 1 runs: append a new one.
 # Steps 2-4 are the column checks that ran on every open before versioning, so a file
@@ -152,6 +163,7 @@ MIGRATIONS = (
     _add_column("audit_events", "detail", "TEXT"),
     _create_restore_details,
     _create_restore_life,
+    _complete_restore_life,
 )
 
 

@@ -1,12 +1,17 @@
 """One rule for the life of a restore record (#218).
 
 A record ends when its light is known to be back, or when a person has changed the light, and not
-before. Only a reading ends one: no command, whatever it returned, and no failed read does. A light is
-switched on by no command: ``turn`` is sent only to a light that was just read as on.
+before. Only a reading ends one, at least SETTLE_SECONDS after the last command: no command, whatever it
+returned, and no failed read does. A light is switched on by no command: ``turn`` is sent only to a light
+that was just read as on.
+
+Old records: when a record is 24 hours past its dim, or 12 hours past the first time its light was seen
+off, a light that is still as our dim left it is sent one last restore, any other is left alone, and the
+record ends. Nothing starts either clock again: no stop, no play, no restart (``time_is_up``).
 
 ``standing`` is the one place that says what a reading means. A play, a stop and the sweep all ask it.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # A light further than this many percentage points from the dim level was changed by hand.
 MANUAL_CHANGE_TOLERANCE_PERCENT = 5
@@ -19,8 +24,10 @@ SETTLE_SECONDS = 30
 # wait is twice the last one, up to RETRY_MAX_SECONDS.
 RETRY_SECONDS = 30
 RETRY_MAX_SECONDS = 15 * 60
-# After this long the service gives up, with a log line.
+# A record ends this long after its dim, or this long after its light was first seen off. The second is
+# shorter, so that a lamp left off for the night is not raised out of a scene of the next evening.
 RESTORE_LIMIT_SECONDS = 24 * 60 * 60
+OFF_LIMIT_SECONDS = 12 * 60 * 60
 
 UNREAD = "unread"
 OFF = "off"
@@ -42,9 +49,31 @@ class Life:
     # (percent, kelvin) states from before the last command: the light may report them until it has settled,
     # and stays in one of them if the command never arrived. (None, None): it could not be read then.
     before: tuple = ()
+    dimmed_at: float | None = None  # when the first dim happened that this record is for
+    off_since: float | None = None  # when the light was first seen off; None once it is seen on
 
     def unsettled(self, now):
         return self.commanded_at is not None and 0 <= now - self.commanded_at < SETTLE_SECONDS
+
+
+def seen(life, standing, now):
+    """The record's life after a look: when its light was first seen off, if it is off."""
+    if standing == OFF:
+        return life if life.off_since is not None else replace(life, off_since=now)
+    # A failed read says nothing, and a late one may be from before the light was switched off.
+    return life if standing in (UNREAD, LATE) or life.off_since is None else replace(life, off_since=None)
+
+
+def time_is_up(life, now):
+    """The record is too old to wait any longer for its light."""
+    return any(since is not None and now - since > limit for since, limit in (
+        (life.dimmed_at, RESTORE_LIMIT_SECONDS), (life.off_since, OFF_LIMIT_SECONDS)))
+
+
+def last_restore_sent(life):
+    """The one last restore of an old record is out: sent on a reading, after its time was up."""
+    return (life.restore_sent and None not in (life.commanded_at, life.dimmed_at)
+            and life.commanded_at - life.dimmed_at > RESTORE_LIMIT_SECONDS and (None, None) not in life.before)
 
 
 def _target(record, life):
@@ -65,7 +94,8 @@ def commanded(record, life, reading, now, restoring_since=None):
         before.append((None, None))
     elif not record or standing(record, life, reading, now) != UNSURE:  # else perhaps a person's, so not ours
         before.append((reading.brightness, reading.kelvin))
-    return Life(restoring_since, restoring_since is not None, now, False, tuple(dict.fromkeys(before)))
+    return replace(life, restoring_since=restoring_since, restore_sent=restoring_since is not None, commanded_at=now,
+                   undelivered=False, before=tuple(dict.fromkeys(before)))
 
 
 def _arrived(record, life, reading):

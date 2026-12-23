@@ -8,7 +8,7 @@ import pytest
 import requests
 
 from app import lights
-from conftest import drain, payload, post
+from conftest import drain, looked_again, payload, post
 
 # Capture the real backend before the client fixture installs its light recorders.
 _prepare, _read_state, _apply_action = lights.prepare, lights.read_state, lights.apply_action
@@ -99,6 +99,7 @@ def test_play_dims_and_stop_restores_a_hass_room(client, hub, restore_records):
     drain()
     assert hub.commands == [(entity, 20) for entity in ENTITIES] + [(entity, 70) for entity in ENTITIES]
     assert all(light == {"state": "on", "brightness": 178} for light in hub.state.values())
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
     receipts = client.conn.execute(

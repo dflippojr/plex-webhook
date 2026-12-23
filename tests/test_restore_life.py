@@ -376,6 +376,8 @@ def test_a_second_dim_that_fails_does_not_make_the_first_one_a_persons_change(ho
     house.now += 60
     lamp.miss = False
     send(service, "media.stop", "Player B")
+    assert lamp.level == 80
+    later(service, house, 60)
     assert lamp.level == 80 and not records(service)
 
 
@@ -426,6 +428,8 @@ def test_an_expiry_leaves_a_room_to_the_playing_room_that_dimmed_it_last(house, 
     later(service, house, 3 * HOUR)
     assert lamp.level == 40
     send(service, "media.stop", "Player A")
+    assert lamp.level == 80
+    later(service, house, 60)
     assert lamp.level == 80 and not records(service)
 
 
@@ -714,6 +718,8 @@ def test_a_database_that_stays_broken_is_given_up_on_with_a_log_line(house, star
     assert "reason=restore_gave_up" in caplog.text
     for player in ("Player A", "Player B"):  # but a stop still tries
         send(service, "media.stop", player)
+    assert house.lamps["light.a"].level == 80
+    later(service, house, 60)
     assert house.lamps["light.a"].level == 80 and not records(service)
 
 
@@ -728,6 +734,8 @@ def test_a_rename_that_the_database_refuses_still_ends_in_a_restore(house, start
     later(service, house, 60)
     assert house.lamps["light.a"].level == 20  # the film still runs
     send(service, "media.stop")
+    assert house.lamps["light.a"].level == 80
+    later(service, house, 60)
     assert house.lamps["light.a"].level == 80 and not records(service)
 
 
@@ -738,7 +746,7 @@ def test_a_backend_that_reports_nothing_ends_no_record_unseen(house, start, monk
         patch.setattr(lights, "apply_action", lambda *_, **__: None)
         send(service, "media.stop")
     assert lamp.level == 20 and records(service)
-    later(service, house, 60)
+    later(service, house, 90)
     assert lamp.level == 80 and not records(service)
 
 
