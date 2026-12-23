@@ -117,10 +117,16 @@ sharing the **receipt's `correlation_id`** and one `detail.action_id`:
    queued, with a snapshot of the resolved lights and brightness levels. A config reload
    afterwards does not change a queued action.
 2. `light.decision` per light that has a brightness decision (target = configured light
-   ID), before its result: outcome `restored`, `skipped_manual_change` (`brightness_changed`
-   or `turned_off`), `skipped_was_off` or `restore_without_read` on restore, and
-   `dim_recorded`, `dim_skipped_off` or `dim_kept_original` on dim. `detail` carries
-   `dim_percent`, `restore_percent` and `observed_percent` (null when unknown). The queued
+   ID), before its result: outcome `restored` (`within_tolerance`, or
+   `brightness_changed` when only the colour temperature goes back), `skipped_manual_change` (`brightness_changed`
+   or `turned_off`), `skipped_was_off` or `restore_without_read` (`read_failed`, or
+   `state_unknown` when the dim did not know the light to be on either, so it gets the
+   brightness command alone) on restore, and `dim_recorded`, `dim_skipped_off` (`was_off`,
+   or `turned_off` when a re-dim finds a dimmed light switched off by hand) or
+   `dim_kept_original` (`record_exists`, or `read_failed` when the re-dim could not read
+   the light) on dim. `detail` carries
+   `dim_percent`, `restore_percent` and `observed_percent` (null when unknown), and
+   `dim_kelvin`, `restore_kelvin` and `observed_kelvin` when known. The queued
    record's `brightness` is the dim level, or null for a restore (read per light at run time).
 3. `light.result` per light (target = configured light ID), in order. A failing light never
    stops later lights or actions.
@@ -147,8 +153,9 @@ summarized as `skipped/owned_by_newer_source`. Queued automation
 batches write nothing until they run, so a dropped batch leaves no record.
 
 `detail.on_behalf_of` is the initiating actor: the unverified `plex-server`, or
-`playback-expiry` for a restore the service ran because a play went stale (those
-rows carry no `event_id`). The row's own
+`playback-expiry` for a restore the service ran because a play went stale or because a
+dimmed room was no longer configured at startup, or `owner-admin` when a reload removed a
+dimmed room (those rows carry no `event_id`). The row's own
 actor is `system`. `export` adds a `detail` object to these rows only.
 
 Outcomes are transport evidence, **never observed bulb state**:
@@ -159,11 +166,11 @@ Outcomes are transport evidence, **never observed bulb state**:
 | `request_accepted_by_transport` | cloud HTTP completed, the local/cloud Tuya reply held no error, or the Home Assistant hub answered 2xx to `light/turn_on` (`hub_accepted`) |
 | `unconfirmed` | a call returned but nothing establishes acceptance (no fallback is attempted) |
 | `failed` | every attempt errored or was explicitly rejected (`tuya_rejected`, or `hub_rejected` for a non-2xx hub reply) |
-| `skipped` | nothing was sent: `light_off`, `manual_change` or `no_record` (decided not to touch the light), or nothing could be tried (`unsupported_brand`, `missing_credentials`, `missing_model`, `no_address`, `library_unavailable`, `invalid_entity_id` for a hass id outside `light.[a-z0-9_]+`, `brightness_only_unsupported` for a dim of an unread hass light, which Home Assistant cannot do without switching it on) |
+| `skipped` | nothing was sent: `light_off`, `manual_change` or `no_record` (decided not to touch the light), `dry_run` (`LIGHT_DRY_RUN` held the command back), or nothing could be tried (`unsupported_brand`, `missing_credentials`, `missing_model`, `no_address`, `library_unavailable`, `invalid_entity_id` for a hass id outside `light.[a-z0-9_]+`, `brightness_only_unsupported` for a dim or restore of a hass light not known to be on, which Home Assistant cannot do without switching it on) |
 
 `detail` also holds the selected `transport` (`lan`, `local`, `cloud`, `hub`, `none`), the
 `credential_source` kind (`environment`, `device_config`, `none`, never a value),
-`progress` (`turn`, `brightness` completed steps) and every `attempts` entry, so a local
+`progress` (`turn`, `brightness`, `color_temp` completed steps) and every `attempts` entry, so a local
 failure followed by a cloud fallback is visible. Summary outcomes: `completed_unverified`,
 `partial`, `unconfirmed`, `failed`, `skipped`, with per-outcome `counts`.
 

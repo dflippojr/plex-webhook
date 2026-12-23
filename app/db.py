@@ -89,9 +89,16 @@ def list_known_clients(conn):
 
 
 # --- light restore records ----------------------------------------------------
-# One row per (room, light) between a dim and its restore. Each call owns its
-# connection so the light-action worker never shares the request connection. The
-# tables exist already: service startup migrated the file (app.storage.open_database).
+# One record per light between a dim and its restore: what the light was before we touched it,
+# what we last saw of it, and what we set it to. A light is in one room, so it is looked up by
+# its id; ``room`` only says whose playback restores it. Each call owns its connection so the
+# light-action worker never shares the request connection. The tables exist already: service
+# startup migrated the file (app.storage.open_database).
+
+# What a controller needs to reach a light that a reload has since removed from the rooms file.
+LIGHT_FIELDS = ("brand", "id", "name", "model", "switch_dp", "brightness_dp")
+_RECORDS = ("light_restore_records r LEFT JOIN light_restore_details d "
+            "ON d.room = r.room AND d.light_id = r.light_id AND d.recorded_at = r.recorded_at")
 
 
 class RestoreRecords:
@@ -104,23 +111,85 @@ class RestoreRecords:
         return storage.connect(self.path)
 
     def get_restore_record(self, room, light_id):
+        """The light's record, or None. Another room's record counts too: a reload may have moved the light.
+
+        ``was_off`` is True (off before the dim: nothing to undo), False (last seen on) or None (not
+        known to be on: a restore must not switch it on). ``restore_kelvin`` and ``dim_kelvin`` are
+        there only when a dim changed the colour temperature.
+        """
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT was_off, restore_percent, dim_percent FROM light_restore_records WHERE room = ? AND light_id = ?",
-                (room, light_id),
-            ).fetchone()
-        return {"was_off": bool(row[0]), "restore_percent": row[1], "dim_percent": row[2]} if row else None
+                f"SELECT r.was_off, r.restore_percent, r.dim_percent, d.state_known, d.restore_kelvin, d.dim_kelvin "
+                f"FROM {_RECORDS} WHERE r.light_id = ? ORDER BY r.room = ? DESC LIMIT 1", (light_id, room)).fetchone()
+        if row is None:
+            return None
+        was_off, restore_percent, dim_percent, known, restore_kelvin, dim_kelvin = row
+        record = {"was_off": None if known == 0 else bool(was_off), "restore_percent": restore_percent,
+                  "dim_percent": dim_percent}
+        if restore_kelvin is not None:
+            record.update(restore_kelvin=restore_kelvin, dim_kelvin=dim_kelvin)
+        return record
 
-    def put_restore_record(self, room, light_id, was_off, restore_percent, dim_percent):
+    def put_restore_record(self, room, light_id, was_off, restore_percent, dim_percent, *, light=None,
+                           restore_kelvin=None, dim_kelvin=None):
+        """Store the light's one record under ``room``, replacing any earlier one; ``was_off`` as above."""
+        now = utc_now()
+        config = json.dumps({key: light[key] for key in LIGHT_FIELDS if key in light} if light else {"id": light_id})
         with WRITE_LOCK, closing(self._connect()) as conn, conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO light_restore_records VALUES (?, ?, ?, ?, ?, ?)",
-                (room, light_id, 1 if was_off else 0, restore_percent, dim_percent, utc_now()),
-            )
+            self._delete(conn, light_id)
+            conn.execute("INSERT INTO light_restore_records VALUES (?, ?, ?, ?, ?, ?)",
+                         (room, light_id, 1 if was_off else 0, restore_percent, dim_percent, now))
+            conn.execute("INSERT INTO light_restore_details (room, light_id, recorded_at, state_known, "
+                         "restore_kelvin, dim_kelvin, light) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (room, light_id, now, 0 if was_off is None else 1, restore_kelvin, dim_kelvin, config))
 
     def delete_restore_record(self, room, light_id):
+        """Forget the light, whichever room its record is under (see get_restore_record)."""
         with WRITE_LOCK, closing(self._connect()) as conn, conn:
-            conn.execute("DELETE FROM light_restore_records WHERE room = ? AND light_id = ?", (room, light_id))
+            self._delete(conn, light_id)
+
+    @staticmethod
+    def _delete(conn, light_id):
+        for table in ("light_restore_records", "light_restore_details"):
+            conn.execute(f"DELETE FROM {table} WHERE light_id = ?", (light_id,))
+
+    def recorded_lights(self):
+        """room -> the lights recorded under it, as configured when they were dimmed.
+
+        A record from before that was stored has the light's id alone.
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(f"SELECT r.room, r.light_id, d.light FROM {_RECORDS} ORDER BY r.rowid").fetchall()
+        found = {}
+        for room, light_id, light in rows:
+            found.setdefault(room, []).append(json.loads(light) if light else {"id": light_id})
+        return found
+
+    def move_room(self, room, new_room):
+        """A reload renamed ``room``: its records and automation ownership follow, in one transaction."""
+        with WRITE_LOCK, closing(self._connect()) as conn, conn:
+            for table, column in (("light_restore_records", "room"), ("light_restore_details", "room"),
+                                  ("automation_room_owners", "target_room"),
+                                  ("automation_room_owners", "trigger_room")):
+                conn.execute(f"UPDATE OR REPLACE {table} SET {column} = ? WHERE {column} = ?", (new_room, room))
+
+    def players(self):
+        """room -> its configured player, as set_players last stored them."""
+        with closing(self._connect()) as conn:
+            return {room: json.loads(player) for room, player in conn.execute("SELECT room, player FROM room_players")}
+
+    def set_players(self, players):
+        with WRITE_LOCK, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM room_players")
+            conn.executemany("INSERT INTO room_players VALUES (?, ?)",
+                             [(room, json.dumps(player)) for room, player in players.items()])
+
+    def clear(self):
+        """Forget everything; only for a dry run's own file."""
+        with WRITE_LOCK, closing(self._connect()) as conn, conn:
+            for table in ("light_restore_records", "light_restore_details", "automation_room_owners",
+                          "room_players"):
+                conn.execute(f"DELETE FROM {table}")
 
     def set_automation_owner(self, target_room, trigger_room):
         """The latest dim owns the target's pending restore; own playback clears ownership."""

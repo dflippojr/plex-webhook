@@ -39,7 +39,7 @@ LIGHTS = (("govee", "verify-govee-1"), ("tuya", "verify-tuya-1"), ("hass", "ligh
 LEVELS = {"dim": 20, "restore": 100}
 # Never handed to the service: the fake backend refuses to start beside them.
 STRIPPED = ("GOVEE_API_KEY", "TUYA_ACCESS_ID", "TUYA_ACCESS_KEY", "HASS_URL", "HASS_TOKEN",
-            "WEBHOOK_TOKEN", "ADMIN_API_TOKEN", "LIGHT_BACKEND")
+            "WEBHOOK_TOKEN", "ADMIN_API_TOKEN", "LIGHT_BACKEND", "LIGHT_DRY_RUN")
 WAIT_S = 30
 
 

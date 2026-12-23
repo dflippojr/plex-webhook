@@ -190,7 +190,7 @@ async def reload_rooms(request: Request):
     _room_config_operation(service, registry.reload, "rooms.reload", correlation)
     service.record_audit(action="rooms.reload", outcome="activated", reason_code="loaded", correlation=correlation,
                          changed_fields=audit.configuration_changes(before, registry.rooms), admin=True)
-    service.playback.init_room_gauges()
+    service.playback.init_room_gauges(lambda: service.light_audit_context(correlation, None, "admin_token"))
     return {"status": "reloaded", "rooms": list(registry.rooms.keys())}
 
 

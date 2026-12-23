@@ -248,6 +248,20 @@ items:
 
       Do not put real paths, logins, tokens, or tailnet names in public comments.
 
+  - key: dim-sunset-and-pause-level
+    kind: feature
+    title: "Lights: dim only after sunset, and to a gentler level on pause than on stop"
+    body: |
+      The optional part of #216, left out of its pull request. Two per-room settings:
+
+      - dim only after sunset. Decide where sunset comes from (the hub's `sun.sun` entity,
+        or coordinates in the gitignored rooms file) and what an unknown sun state does.
+      - on pause, go to a level between dimmed and normal instead of a full restore, and
+        never above the light's own original level. Decide when a long pause gives up, and
+        whether a pause still fires the room's `restore` automations.
+
+      Both build on the light's one restore record (`RestoreRecords` in `app/db.py`).
+
   - key: remove-device-controllers
     kind: deferred
     title: "Light control: remove the Govee and Tuya controllers once the hub carries the lights"

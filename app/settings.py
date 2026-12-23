@@ -7,6 +7,7 @@ them needs no restart. Reading settings opens no file.
 LIGHT_BACKEND selects the light backend: unset or empty uses the real
 controllers, ``fake`` the offline FakeController (app.lights). Any other value
 raises LightBackendError, so a typo never silently picks either one.
+LIGHT_DRY_RUN (``true`` or ``1``) reads lights but sends them nothing; it is as strict.
 """
 import os
 from dataclasses import dataclass
@@ -31,6 +32,16 @@ def light_backend(environ):
     if value == "fake":
         return "fake"
     raise LightBackendError("code=unrecognised_value variable=LIGHT_BACKEND")
+
+
+def light_dry_run(environ):
+    """Whether LIGHT_DRY_RUN asks for a dry run; an unclear value is refused, so it never controls lights by mistake."""
+    value = environ.get("LIGHT_DRY_RUN", "")
+    if value in ("", "false", "0"):
+        return False
+    if value in ("true", "1"):
+        return True
+    raise LightBackendError("code=unrecognised_value variable=LIGHT_DRY_RUN")
 
 
 def env_int(environ, name, default):
@@ -67,13 +78,15 @@ class Settings:
     webhook_token_digest: bytes | None = None
     # "real" (the default) or "fake"; see LIGHT_BACKEND above.
     light_backend: str = "real"
+    # Log light commands instead of sending them; see LIGHT_DRY_RUN above.
+    light_dry_run: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
         """Settings from the environment.
 
         Raises auth.WebhookTokenError for an unusable WEBHOOK_TOKEN and LightBackendError for an
-        unrecognised LIGHT_BACKEND.
+        unrecognised LIGHT_BACKEND or LIGHT_DRY_RUN.
         """
         environ = os.environ if environ is None else environ
         defaults = cls()
@@ -87,4 +100,5 @@ class Settings:
             light_read_timeout_s=_read_timeout(environ),
             webhook_token_digest=auth.webhook_token_digest(environ.get("WEBHOOK_TOKEN", "")),
             light_backend=light_backend(environ),
+            light_dry_run=light_dry_run(environ),
         )

@@ -149,6 +149,15 @@ def test_hub_token_never_leaves_the_authorization_header(client, hub, caplog):
         responses.append(client.get("/rooms/cinema/lights"))
 
     play_and_stop()                       # reads and accepted commands
+    for fail in ("status", "exception"):  # the hub fails between the dim and its restore: the command fails too
+        post(client, payload("media.play", "Synthetic TV", "synthetic-player"))
+        drain()
+        hub.fail = fail
+        responses.append(post(client, payload("media.stop", "Synthetic TV", "synthetic-player")))
+        drain()
+        hub.fail = None
+        for light in hub.state.values():  # by hand, since the restore failed
+            light["brightness"] = 179
     hub.fail = "status"                   # non-2xx replies whose bodies carry the token
     play_and_stop()
     hub.fail = "exception"                # exceptions whose messages carry the URL, headers and token
