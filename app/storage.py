@@ -164,6 +164,7 @@ MIGRATIONS = (
     _create_restore_details,
     _create_restore_life,
     _complete_restore_life,
+    _add_column("light_restore_life", "seen_back", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 

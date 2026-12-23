@@ -319,7 +319,7 @@ events, the light restore records and the [audit trail](docs/audit.md).
   `events.attachments` and `audit_events.detail` are added if missing. Step 5
   adds the `light_restore_details` and `room_players` tables; pending restore
   records are kept and work as before. Step 6 adds the `light_restore_life` table for
-  them, and step 7 the times their limits count from. Rows are kept. Webhook, audit and restore-record writes run no DDL.
+  them, and steps 7 and 8 what its rule needs to know about their light. Rows are kept. Webhook, audit and restore-record writes run no DDL.
 - **WAL.** Startup puts the file in WAL mode, so a reader (the audit CLI, a
   backup, `list` paused in a pager) never blocks a webhook or audit write. If
   the file cannot switch (another process holds it open, or it sits on a
@@ -518,8 +518,9 @@ playback_idle_minutes: 360   # optional top-level, integer 1-10080, default 360 
 ```
 
 Player state lives in memory only. After a restart, every room that still has a
-pending restore and no play expires one idle period after its last dim, however often
-the service restarts, so it is restored even if no pause/stop ever comes. Restore
+pending restore and no play expires one idle period after its last dim, but at least 4
+hours after it, since the length of the film is not known any more. More restarts do not
+start that time again, so it is restored even if no pause/stop ever comes. Restore
 records that cannot be read at startup are read again every 30 seconds. A room that an automation dimmed is restored with
 the room that triggered it.
 
@@ -638,7 +639,8 @@ Govee is already percent).
     again if the last one is known to have failed). While that keeps failing, the waits
     double from 30 seconds up to 15 minutes. A pause/stop does not wait.
   - A light that is **off** is left off and looked at every 30 seconds. When it comes on
-    at the dim level, it gets its original level back.
+    at the dim level, it gets its original level back. One that was seen back right after
+    its restore and is off at the next look was switched off by a person: its record ends.
   - For 30 seconds after a command, a light or its hub may still report an older state.
     Such a reading ends nothing and is not taken for a change by hand. A level that is
     neither the old nor the new one is looked at once more after those 30 seconds.
@@ -652,8 +654,11 @@ Govee is already percent).
   - A restore that a database error or a full queue stopped is run again, for 24 hours.
 
   What it cannot tell: a hub that goes on reporting "on" for a light that was switched off
-  by hand can have it switched on again; and a level that a person sets within seconds of a
-  pause/stop can pass for a late report, if the hub lags, and be overwritten by the restore.
+  by hand can have it switched on again; a level that a person sets within seconds of a
+  pause/stop can pass for a late report, if the hub lags, and be overwritten by the restore;
+  and a light that a person dims to about the dim level (within 5 points) in the 30 to 60
+  seconds after a pause/stop looks as if it had missed its restore, also with a prompt hub,
+  and is raised again.
 
   The rule is in `app/restore_life.py`.
 - *Groups.* **List single lamps, not groups.** A Home Assistant group reads as on when one

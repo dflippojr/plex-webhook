@@ -28,6 +28,9 @@ RETRY_MAX_SECONDS = 15 * 60
 # shorter, so that a lamp left off for the night is not raised out of a scene of the next evening.
 RESTORE_LIMIT_SECONDS = 24 * 60 * 60
 OFF_LIMIT_SECONDS = 12 * 60 * 60
+# After a restart nobody knows how long the film is, so a room stays dimmed at least this long from its last
+# dim, also when playback_idle_minutes is shorter: long enough for all but the longest films.
+RESTART_IDLE_SECONDS = 4 * 60 * 60
 
 UNREAD = "unread"
 OFF = "off"
@@ -51,13 +54,18 @@ class Life:
     before: tuple = ()
     dimmed_at: float | None = None  # when the first dim happened that this record is for
     off_since: float | None = None  # when the light was first seen off; None once it is seen on
+    # The last look showed the light back, too soon after the restore to end the record on it. If the light is
+    # off now, a person switched it off since, and there is nothing left to restore.
+    seen_back: bool = False
 
     def unsettled(self, now):
         return self.commanded_at is not None and 0 <= now - self.commanded_at < SETTLE_SECONDS
 
 
 def seen(life, standing, now):
-    """The record's life after a look: when its light was first seen off, if it is off."""
+    """The record's life after a look: when its light was first seen off, if it is off, and whether it was back."""
+    if standing in (BACK, DIMMED):  # dimmed after all: the hub had shown the command and not the light
+        life = replace(life, seen_back=standing == BACK)
     if standing == OFF:
         return life if life.off_since is not None else replace(life, off_since=now)
     # A failed read says nothing, and a late one may be from before the light was switched off.
@@ -95,7 +103,7 @@ def commanded(record, life, reading, now, restoring_since=None):
     elif not record or standing(record, life, reading, now) != UNSURE:  # else perhaps a person's, so not ours
         before.append((reading.brightness, reading.kelvin))
     return replace(life, restoring_since=restoring_since, restore_sent=restoring_since is not None, commanded_at=now,
-                   undelivered=False, before=tuple(dict.fromkeys(before)))
+                   undelivered=False, seen_back=False, before=tuple(dict.fromkeys(before)))
 
 
 def _arrived(record, life, reading):

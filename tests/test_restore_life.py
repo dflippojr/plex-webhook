@@ -118,9 +118,9 @@ def settle(service):
         drain(service)
 
 
-def send(service, event, player="Player A", media="movie"):
+def send(service, event, player="Player A", media="movie", **metadata):
     body = payload(event, player)
-    body["Metadata"]["type"] = media
+    body["Metadata"].update(type=media, **metadata)
     service.playback.handle_event(body, service.light_audit_context(audit.correlation_id(), None))
     settle(service)
 
@@ -814,8 +814,9 @@ def test_a_restart_in_an_ordinary_film_leaves_the_lights_dimmed(house, start):
     """A play knows the film's length, a restart does not: a short idle period would end the film's dim."""
     lamp = house.lamps["light.a"]
     service = start("playback_idle_minutes: 60\n" + DEN)
-    send(service, "media.play")
+    send(service, "media.play", duration=2 * HOUR * 1000)
     later(service, house, 61 * 60)
+    assert lamp.level == 20  # the film's length holds until the restart
     service = start()
     later(service, house, 2 * HOUR)
     assert lamp.level == 20, "lights up in the film"

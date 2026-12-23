@@ -147,9 +147,11 @@ class RestoreRecords:
                          "restore_kelvin, dim_kelvin, light) VALUES (?, ?, ?, ?, ?, ?, ?)",
                          (room, light_id, now, 0 if was_off is None else 1, restore_kelvin, dim_kelvin, config))
             conn.execute("INSERT INTO light_restore_life (light_id, recorded_at, restoring_since, restore_sent, "
-                         "commanded_at, undelivered, before, dimmed_at, off_since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         "commanded_at, undelivered, before, dimmed_at, off_since, seen_back) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                          (light_id, now, life.restoring_since, int(life.restore_sent), life.commanded_at,
-                          int(life.undelivered), json.dumps(life.before), life.dimmed_at, life.off_since))
+                          int(life.undelivered), json.dumps(life.before), life.dimmed_at, life.off_since,
+                          int(life.seen_back)))
 
     def life(self, light_id):
         """Where the light's record is in its life (app.restore_life).
@@ -158,16 +160,16 @@ class RestoreRecords:
         """
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT l.restoring_since, l.restore_sent, l.commanded_at, l.undelivered, l.before, "
-                               "l.dimmed_at, l.off_since, r.recorded_at, r.was_off "
+                               "l.dimmed_at, l.off_since, l.seen_back, r.recorded_at, r.was_off "
                                f"FROM {_RECORDS} WHERE r.light_id = ?", (light_id,)).fetchone()
         if row is None:
             return Life()
-        since, sent, commanded_at, undelivered, before, dimmed_at, off_since, recorded_at, was_off = row
+        since, sent, commanded_at, undelivered, before, dimmed_at, off_since, seen_back, recorded_at, was_off = row
         if dimmed_at is None:
             dimmed_at = datetime.fromisoformat(recorded_at).timestamp()
             off_since = dimmed_at if was_off else off_since
         return Life(since, bool(sent), commanded_at, bool(undelivered),
-                    tuple(tuple(state) for state in json.loads(before or "[]")), dimmed_at, off_since)
+                    tuple(tuple(state) for state in json.loads(before or "[]")), dimmed_at, off_since, bool(seen_back))
 
     def set_commanded(self, light_ids, at, undelivered=()):
         """The commands for these lights ended at ``at``; those in ``undelivered`` are known to have failed."""

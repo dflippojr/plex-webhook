@@ -223,7 +223,8 @@ class PlaybackState:
         owners, dim_times = self.records.automation_owners(), self.records.dim_times()
         sources = set(owners.values())
         with self._lock:
-            now, wall, idle = self.clock(), self.wall(), self.registry.playback_idle_seconds()
+            now, wall = self.clock(), self.wall()
+            idle = max(self.registry.playback_idle_seconds(), restore_life.RESTART_IDLE_SECONDS)
             self.pending_rooms.update(dimmed | sources)
             for room_key in dimmed - owners.keys() | sources:
                 if self.active_clients.get(room_key):  # it began to play before this could be read
@@ -702,7 +703,7 @@ class PlaybackState:
                 continue
             if reading.ok and not reading.on:
                 # Switched off by hand since the last dim: keep what it was, but it may stay off.
-                if existing and not restore_life.time_is_up(life, now):
+                if existing and not life.seen_back and not restore_life.time_is_up(life, now):
                     self._remember(room_key, light, None, existing,
                                    replace(restore_life.seen(life, OFF, now), restoring_since=None))
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "turned_off", settings,
@@ -850,8 +851,9 @@ class PlaybackState:
                       "manual_change"),
         }[standing]
         # Too soon after a command, a hub may show what it was told and not what the light did.
-        look.ends = not look.send and (standing in (None, CHANGED) or standing == BACK and not life.unsettled(now))
-        if standing in (OFF, DIMMED, CHANGED, UNREAD) and restore_life.time_is_up(stored, now):
+        look.ends = not look.send and (standing in (None, CHANGED) or standing == BACK and not life.unsettled(now)
+                                       or standing == OFF and life.seen_back)
+        if not look.ends and standing in (OFF, DIMMED, CHANGED, UNREAD) and restore_life.time_is_up(stored, now):
             self._look_at_old(look, room_key, stored, retry)
         if look.send and retry and standing == DIMMED and life.restore_sent:
             look.pause = max(life.commanded_at + self._retries.get(light_id, (0, 0))[1] - now, 0)
@@ -895,7 +897,7 @@ class PlaybackState:
         return applied + blind_applied if isinstance(applied, list) and isinstance(blind_applied, list) else None
 
     def _confirm(self, room_key, sends, applied):
-        """Store how the commands went. Whether they arrived is for a later look to say."""
+        """Store how the commands went, and which lights show it. That ends no record: a later look does."""
         now, results = self.wall(), {result.target_id: result for result in applied}
         failed = {light_id for light_id, result in results.items() if result.outcome == "failed"
                   or result.outcome == "skipped" and result.reason not in NOTHING_TO_DELIVER}
@@ -907,6 +909,10 @@ class PlaybackState:
                 self._remember(room_key, look.light, look.record["was_off"], look.record, look.untouched)
             elif reason == "unsupported_brand":  # never dimmed either, so there is nothing to wait for
                 look.ends = True
+            elif look.standing in (DIMMED, CHANGED):  # it showed the dim, so showing the original is news
+                if restore_life.standing(look.record, look.life, lights.read_state(look.light), now) == BACK:
+                    self._remember(room_key, look.light, look.record["was_off"], look.record,
+                                   replace(look.life, commanded_at=now, undelivered=look.failed, seen_back=True))
 
     def _schedule_retries(self, known, postponed, retry):
         """Look again at every light whose record did not end: soon after a command that may have arrived, ever

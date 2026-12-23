@@ -337,6 +337,7 @@ def test_first_upgrade_starts_on_the_existing_schema_while_a_reader_holds_the_fi
         storage._create_restore_details(conn)  # everything the pending steps would add is there already
         storage._create_restore_life(conn)
         storage._complete_restore_life(conn)
+        storage.MIGRATIONS[7](conn)
         before = _snapshot(conn)
     conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
@@ -377,6 +378,7 @@ def test_sync_stays_full_unless_the_file_is_in_wal_on_startup_and_later_connecti
         storage._create_restore_details(conn)
         storage._create_restore_life(conn)
         storage._complete_restore_life(conn)
+        storage.MIGRATIONS[7](conn)
     conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
     later = []
