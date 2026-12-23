@@ -17,6 +17,7 @@ import pytest
 from app import audit, lights
 from app import service as service_module
 from app.db import RestoreRecords
+from app.restore_life import Life
 from app.dispatcher import PlaybackState
 from conftest import drain, payload
 from conftest import records as audited
@@ -544,6 +545,21 @@ def test_an_old_record_ends_after_one_last_restore(house, start, caplog, trouble
     assert "reason=restore_gave_up" in caplog.text
 
 
+@pytest.mark.parametrize("was_off, level", [(0, 80), (1, 20)])
+def test_a_record_from_an_earlier_release_is_as_old_as_its_row(house, start, settings, was_off, level):
+    lamp = house.lamps["light.a"]
+    start(DEN)
+    with closing(sqlite3.connect(settings.db_path)) as conn, conn:
+        conn.execute("INSERT INTO light_restore_records VALUES ('den', 'light.a', ?, 80, 20, '1970-01-02T00:00:00+00:00')",
+                     (was_off,))
+    lamp.by_hand(level=20)
+    service = start()
+    assert service.records.dim_times() == {"den": 86400}
+    assert service.records.life("light.a") == Life(dimmed_at=86400, off_since=86400 if was_off else None)
+    later(service, house, 90)
+    assert lamp.level == level and not records(service)
+
+
 def test_a_play_on_an_old_record_keeps_the_original_of_a_lamp_that_is_still_dimmed(house, start):
     lamp = house.lamps["light.a"]
     send(start(DEN), "media.play")
@@ -575,6 +591,69 @@ def test_a_play_on_an_old_record_takes_the_lamp_as_it_is_now(house, start, off_a
     send(service, "media.stop")
     later(service, house, 60)
     assert lamp.level == 60 and not records(service)
+
+
+def test_plays_do_not_start_the_clock_of_a_lamp_that_never_came_back(house, start, caplog):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.miss = True
+    send(service, "media.stop")
+    for _ in range(3):
+        later(service, house, 7 * HOUR)
+        send(service, "media.play")
+        assert service.records.get_restore_record("den", "light.a")["restore_percent"] == 80
+        send(service, "media.stop")
+    assert records(service)
+    later(service, house, 4 * HOUR)
+    assert "reason=restore_gave_up" in caplog.text and not records(service)
+
+
+def test_a_lamp_that_was_back_starts_a_new_record(house, start):
+    """Its old record never saw it back: the service went down right after the restore."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    send(service, "media.stop")
+    house.now += 23 * HOUR
+    service = start()
+    send(service, "media.play")
+    house.now += 2 * HOUR
+    lamp.miss = True
+    send(service, "media.stop")
+    later(service, house, 10 * 60)
+    lamp.miss = False
+    later(service, house, 15 * 60)
+    assert lamp.level == 80 and not records(service)
+
+
+def test_a_lamp_dimmed_by_hand_after_a_late_restore_stays_dim(house, start):
+    """However long the restore had failed, the lamp is looked at soon after it worked."""
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.miss = True
+    send(service, "media.stop")
+    later(service, house, HOUR)
+    lamp.miss = False
+    while lamp.level == 20:
+        later(service, house, 30)
+    later(service, house, 60)
+    lamp.by_hand(level=20)
+    later(service, house, HOUR)
+    assert lamp.level == 20 and not records(service)
+
+
+def test_a_command_that_is_lost_again_and_again_is_sent_ever_later(house, start):
+    service, lamp = start(DEN), house.lamps["light.a"]
+    send(service, "media.play")
+    lamp.lost = True
+    send(service, "media.stop")
+    house.commands.clear()
+    later(service, house, 16 * 60)
+    assert len(house.commands) == 5  # after 30 s, then 1, 2, 4 and 8 minutes later
+    send(service, "media.stop")
+    assert len(house.commands) == 6  # a stop does not wait
+    lamp.lost = False
+    later(service, house, 90)
+    assert lamp.level == 80 and not records(service)
 
 
 # --- a hub that reports a command as done ---------------------------------------------------------------
@@ -658,6 +737,15 @@ def test_a_room_renamed_before_a_start_with_a_database_error_is_still_recognized
     assert lamp.level == 80
 
 
+def test_a_stop_in_a_renamed_room_before_the_players_could_be_loaded_is_not_lost(house, start, monkeypatch):
+    send(start(DEN), "media.play")
+    with monkeypatch.context() as patch:
+        failing(patch, "players")
+        service = start(DEN.replace("den:", "studio:"))
+    send(service, "media.stop")
+    assert house.lamps["light.a"].level == 80
+
+
 def test_a_file_from_an_earlier_build_without_the_players_table_is_completed(house, start, settings):
     send(start(DEN), "media.play")
     with closing(sqlite3.connect(settings.db_path)) as conn, conn:
@@ -677,9 +765,9 @@ def test_restarts_do_not_start_the_expiry_again(house, start, renamed):
     lamp = house.lamps["light.a"]
     service = start(DEN)
     send(service, "media.play")
-    for _ in range(2):
+    for room in ("studio", "den"):
         later(service, house, 2.5 * HOUR)
-        service = start(DEN.replace("den:", "studio:") if renamed else None)
+        service = start(DEN.replace("den:", f"{room}:") if renamed else None)
     assert lamp.level == 20
     later(service, house, 1.25 * HOUR)
     assert lamp.level == 80, "lamp left dimmed"
@@ -689,9 +777,10 @@ def test_restarts_do_not_start_the_expiry_again(house, start, renamed):
 
 
 def test_a_restore_that_a_full_queue_dropped_is_run_later(house, start):
-    service, release = start(DEN), threading.Event()
+    service, started, release = start(DEN), threading.Event(), threading.Event()
     send(service, "media.play")
-    service.queue.submit(release.wait, 10)
+    service.queue.submit(lambda: (started.set(), release.wait(10)))
+    assert started.wait(10)  # else the full queue drops this one, and the stop runs
     limit, service.queue.limit = service.queue.limit, 1
     service.playback.handle_event(payload("media.stop", "Player A"))
     for _ in range(2):
@@ -700,7 +789,7 @@ def test_a_restore_that_a_full_queue_dropped_is_run_later(house, start):
     release.set()
     settle(service)
     assert house.lamps["light.a"].level == 20
-    later(service, house, 60)
+    later(service, house, 120)
     assert house.lamps["light.a"].level == 80 and not records(service)
 
 
@@ -821,6 +910,7 @@ class Evening:
     def __init__(self, seed, house, start, rooms_file, **settings):
         self.rng, self.house, self.start, self.rooms_file = random.Random(seed), house, start, rooms_file
         self.settings, self.log, self.with_database_trouble = settings, [], seed % 2
+        self.outlived, self.switched, self.given_up = False, set(), set()
         house.lamps.clear()
         for name in "abc":
             level = self.rng.choice([80, 90, 63, 20, 23, 10])
@@ -831,7 +921,8 @@ class Evening:
 
     def run(self, steps=40):
         steps_by_weight = [(self.play, 6), (self.stop, 5), (self.wait, 8), (self.person, 5), (self.trouble, 6),
-                           (self.database_trouble, 2 * self.with_database_trouble), (self.reload, 1), (self.restart, 1)]
+                           (self.database_trouble, 2 * self.with_database_trouble), (self.reload, 1), (self.restart, 1),
+                           (self.outage, 0.7)]
         for step in self.rng.choices(*zip(*steps_by_weight), k=steps):
             step()
 
@@ -852,6 +943,8 @@ class Evening:
         lamp, level = self.house.lamps[light_id], self.rng.choice([50, 57, 70])
         if not lamp.on or self.rng.random() < 0.4:
             self.say("switch", light_id, not lamp.on)
+            self.switched.add(light_id)
+            self.may_be_given_up(light_id)
             lamp.by_hand(on=not lamp.on)
             return
         self.say("set", light_id, level)
@@ -866,6 +959,7 @@ class Evening:
         lamp, kind = self.house.lamps[light_id], self.rng.choice(["lag", "miss", "lost", "refuses", "unreadable"])
         setattr(lamp, kind, self.rng.choice([5, 20]) if kind == "lag" and not lamp.lag else not getattr(lamp, kind))
         self.say(kind, light_id, getattr(lamp, kind))
+        self.may_be_given_up(light_id)
         if kind == "unreadable" and light_id == "light.b":
             self.wanted[light_id] = self.wanted[light_id] | {100}  # dimmed unread: the room's fallback
 
@@ -873,6 +967,8 @@ class Evening:
         """Half of the restore-record calls fail during the next play, stop, wait or reload."""
         connect, step = self.service.records._connect, self.rng.choice([self.play, self.stop, self.wait, self.reload])
         self.say("database trouble")
+        for light_id in self.house.lamps:
+            self.may_be_given_up(light_id)
 
         def unreliable():
             if self.rng.random() < 0.5:
@@ -897,6 +993,23 @@ class Evening:
         self.say("restart")
         self.service.stop()
         self.service = self.start(**self.settings)
+
+    def outage(self):
+        """The service is down for hours or days. A lamp that is well and still dimmed is restored after it."""
+        hours = self.rng.choice([1, 13, 30, 60])
+        self.say("outage", hours)
+        self.service.stop()
+        self.house.now += hours * HOUR
+        self.outlived = self.outlived or hours > 1
+        for light_id, lamp in self.house.lamps.items():
+            if light_id in self.switched or any((lamp.lag, lamp.miss, lamp.lost, lamp.refuses, lamp.unreadable)):
+                self.may_be_given_up(light_id)
+        self.service = self.start(**self.settings)
+
+    def may_be_given_up(self, light_id):
+        """Its record may be too old by now to wait for it, so it may end as a dim left it."""
+        if self.outlived:
+            self.given_up.add(light_id)
 
     def say(self, *what):
         self.log.append(what)
@@ -928,9 +1041,11 @@ def test_no_off_light_comes_on_and_every_light_is_back(house, start, rooms_file,
     evening.end()
     assert house.switched_on == [], evening.story()
     for light_id, lamp in house.lamps.items():
+        if light_id in evening.given_up:
+            evening.wanted[light_id] = evening.wanted[light_id] | {20, 40}
         assert min(abs(lamp.level - level) for level in evening.wanted[light_id]) <= 5, (
             f"{light_id} is at {lamp.level}, not {evening.wanted[light_id]}\n{evening.story()}")
-    assert house.lamps["light.a"].kelvin == 4000, evening.story()
+    assert house.lamps["light.a"].kelvin == 4000 or "light.a" in evening.given_up, evening.story()
     assert not records(evening.service), evening.story()
     assert evening.service.metrics.audit_failures._value.get() == 0
 

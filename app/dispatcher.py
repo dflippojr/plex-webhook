@@ -67,6 +67,8 @@ class _Look:
     send: bool = False
     skipped: str | None = None  # the result's reason when nothing is sent
     ends: bool = False
+    failed: bool = False  # its command is known not to have arrived
+    pause: float = 0.0  # it is still dimmed, but its next command is this many seconds away
     store: bool = False
     untouched: Life = Life()  # the record's life if the light turns out not to be commanded
 
@@ -427,11 +429,12 @@ class PlaybackState:
                 now = self.clock()
                 ids = {light["id"] for room_lights in waiting.values() for light in room_lights}
                 self._retries = {light_id: self._retries.get(light_id, (now, 0)) for light_id in ids}
+                for light in waiting.get(room_key, ()):  # a stop or pause does not wait
+                    self._retries[light["id"]] = now, 0
                 due = {light_id for light_id, (when, _) in self._retries.items() if when <= now}
             owners, playing = self.records.automation_owners(), self._lights_playing()
             for room, room_lights in waiting.items():
-                room_lights = [light for light in room_lights if light["id"] not in playing
-                               and (light["id"] in due or room == room_key)]
+                room_lights = [light for light in room_lights if light["id"] in due - playing]
                 if not room_lights or self.active_clients.get(room) or self.active_clients.get(owners.get(room)):
                     continue
                 action_id = audit.correlation_id()
@@ -495,7 +498,7 @@ class PlaybackState:
                 self._expiries.pop(room_key, None)
                 self.dispatch_lifecycle(room_key, "dim", audit_context)
             elif (was_active and not is_active) or (not was_active and event in DEACTIVATE_EVENTS
-                                                     and (room_key in self.pending_rooms or "records" in self._unloaded)):
+                                                     and (room_key in self.pending_rooms or self._unloaded)):
                 # The second case: a restart lost the player state but the dim's records survived, or may have.
                 self._end_play(room_key)
                 self.dispatch_lifecycle(room_key, "restore", audit_context)
@@ -850,6 +853,9 @@ class PlaybackState:
         look.ends = not look.send and (standing in (None, CHANGED) or standing == BACK and not life.unsettled(now))
         if standing in (OFF, DIMMED, CHANGED, UNREAD) and restore_life.time_is_up(stored, now):
             self._look_at_old(look, room_key, stored, retry)
+        if look.send and retry and standing == DIMMED and life.restore_sent:
+            look.pause = max(life.commanded_at + self._retries.get(light_id, (0, 0))[1] - now, 0)
+            look.send = not look.pause
         look.store = not look.ends and (look.send or first or life != stored)
         since = now if first else life.restoring_since
         look.untouched = look.life = replace(life, restoring_since=since)
@@ -891,10 +897,11 @@ class PlaybackState:
     def _confirm(self, room_key, sends, applied):
         """Store how the commands went. Whether they arrived is for a later look to say."""
         now, results = self.wall(), {result.target_id: result for result in applied}
-        self.records.set_commanded([look.light_id for look in sends], now, {
-            light_id for light_id, result in results.items() if result.outcome == "failed"
-            or result.outcome == "skipped" and result.reason not in NOTHING_TO_DELIVER})
+        failed = {light_id for light_id, result in results.items() if result.outcome == "failed"
+                  or result.outcome == "skipped" and result.reason not in NOTHING_TO_DELIVER}
+        self.records.set_commanded([look.light_id for look in sends], now, failed)
         for look in sends:
+            look.failed = look.light_id in failed
             reason = results[look.light_id].reason if look.light_id in results else None
             if reason == "brightness_only_unsupported":  # not commanded after all (hass)
                 self._remember(room_key, look.light, look.record["was_off"], look.record, look.untouched)
@@ -902,15 +909,19 @@ class PlaybackState:
                 look.ends = True
 
     def _schedule_retries(self, known, postponed, retry):
-        """Look again at every light whose record did not end; ever later while its commands or reads fail."""
+        """Look again at every light whose record did not end: soon after a command that may have arrived, ever
+        later while reads or commands fail. The commands themselves come ever later in both cases."""
         with self._lock:
             now = self.clock()
             for look in known:
                 _, wait = self._retries.pop(look.light_id, (now, 0))
-                if not look.ends:
+                if look.pause:
+                    self._retries[look.light_id] = now + look.pause, wait
+                elif not look.ends:
                     failing = look.send or look.standing == UNREAD
                     wait = restore_life.next_wait(wait if retry else 0) if failing else 0
-                    self._retries[look.light_id] = now + (wait or restore_life.RETRY_SECONDS), wait
+                    soon = not wait or look.send and not look.failed
+                    self._retries[look.light_id] = now + (restore_life.RETRY_SECONDS if soon else wait), wait
             self._retries.update((light_id, (now, 0)) for light_id in postponed)
 
     def apply(self, room_key: str, action: str, room_lights=None, audit_context=None, action_id=None, settings=None,

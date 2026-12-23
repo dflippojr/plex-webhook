@@ -141,8 +141,8 @@ only when a reading shows the light back or changed by a person (README, "When a
 done"). Each further try that sends a command writes the same four kinds of record under its
 own correlation and action ID, for the lights it commands only; on behalf of
 `playback-expiry` when the background check ran it, or of the pause/stop that did. A look
-that sends nothing writes no audit record. Giving up after 24 hours is the log line
-`reason=restore_gave_up`, not an audit record.
+that sends nothing writes no audit record. Giving up on an old record (README, "Old
+records") is the log line `reason=restore_gave_up`, not an audit record.
 
 An action dropped before it started has only the queued record and a `skipped` summary
 with no decisions or results: `superseded` when a newer action for the same room replaced

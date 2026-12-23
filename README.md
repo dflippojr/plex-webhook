@@ -319,7 +319,7 @@ events, the light restore records and the [audit trail](docs/audit.md).
   `events.attachments` and `audit_events.detail` are added if missing. Step 5
   adds the `light_restore_details` and `room_players` tables; pending restore
   records are kept and work as before. Step 6 adds the `light_restore_life` table for
-  them. Rows are kept. Webhook, audit and restore-record writes run no DDL.
+  them, and step 7 the times their limits count from. Rows are kept. Webhook, audit and restore-record writes run no DDL.
 - **WAL.** Startup puts the file in WAL mode, so a reader (the audit CLI, a
   backup, `list` paused in a pager) never blocks a webhook or audit write. If
   the file cannot switch (another process holds it open, or it sits on a
@@ -518,8 +518,9 @@ playback_idle_minutes: 360   # optional top-level, integer 1-10080, default 360 
 ```
 
 Player state lives in memory only. After a restart, every room that still has a
-pending restore and no play gets the idle period as its expiry, so it is restored
-even if no pause/stop ever comes. A room that an automation dimmed is restored with
+pending restore and no play expires one idle period after its last dim, however often
+the service restarts, so it is restored even if no pause/stop ever comes. Restore
+records that cannot be read at startup are read again every 30 seconds. A room that an automation dimmed is restored with
 the room that triggered it.
 
 ### Optional Plex server allow-list
@@ -630,19 +631,29 @@ Govee is already percent).
   **a reading shows it is back, or shows that a person changed it**, and not before. What a
   command returned never ends a record, and neither does a failed read. Until then the
   30-second background check looks again, and so does the room's next pause/stop:
+  - Only a reading at least **30 seconds after the last command** ends a record, since a hub
+    may report a command as done although the light missed it.
   - A light still at the dim level (a failed or lost command) is sent its restore again.
     A light that cannot be read is only read again (and gets the brightness command alone
     again if the last one is known to have failed). While that keeps failing, the waits
-    double from 30 seconds up to 15 minutes.
+    double from 30 seconds up to 15 minutes. A pause/stop does not wait.
   - A light that is **off** is left off and looked at every 30 seconds. When it comes on
     at the dim level, it gets its original level back.
   - For 30 seconds after a command, a light or its hub may still report an older state.
     Such a reading ends nothing and is not taken for a change by hand. A level that is
     neither the old nor the new one is looked at once more after those 30 seconds.
   - A room that is playing again waits for its own next restore, with its original levels.
-  - After **24 hours** the service gives up and logs `reason=restore_gave_up` with the
-    room and the light's id. A restore that a database error or a full queue stopped is
-    run again in the same way.
+  - *Old records.* When a record is **24 hours past its dim, or 12 hours past the first
+    time its light was seen off**, a light that is still as the dim left it is sent one last
+    restore, any other is left alone, and the record ends. No stop, play or restart starts
+    either clock again. If the light is not back by then, the log says
+    `reason=restore_gave_up` with the room and the light's id. A light that cannot be read
+    at that moment gets up to about 15 more minutes, for a hub that starts after the service.
+  - A restore that a database error or a full queue stopped is run again, for 24 hours.
+
+  What it cannot tell: a hub that goes on reporting "on" for a light that was switched off
+  by hand can have it switched on again; and a level that a person sets within seconds of a
+  pause/stop can pass for a late report, if the hub lags, and be overwritten by the restore.
 
   The rule is in `app/restore_life.py`.
 - *Groups.* **List single lamps, not groups.** A Home Assistant group reads as on when one
