@@ -117,7 +117,8 @@ sharing the **receipt's `correlation_id`** and one `detail.action_id`:
    queued, with a snapshot of the resolved lights and brightness levels. A config reload
    afterwards does not change a queued action.
 2. `light.decision` per light that has a brightness decision (target = configured light
-   ID), before its result: outcome `restored`, `skipped_manual_change` (`brightness_changed`
+   ID), before its result: outcome `restored` (`within_tolerance`, or
+   `brightness_changed` when only the colour temperature goes back), `skipped_manual_change` (`brightness_changed`
    or `turned_off`), `skipped_was_off` or `restore_without_read` (`read_failed`, or
    `state_unknown` when the dim did not know the light to be on either, so it gets the
    brightness command alone) on restore, and `dim_recorded`, `dim_skipped_off` (`was_off`,

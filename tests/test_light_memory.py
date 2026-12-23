@@ -31,15 +31,20 @@ def one_room(key="den", *configured):
 
 
 @pytest.fixture
-def start(rooms_file, make_service, settings):
+def start(rooms_file, make_service, settings, monkeypatch):
     """Start a service on ``text``; calling it again is a restart on the same database."""
+    lamps, build = {}, lights.FakeController.__init__
+
+    def with_the_same_lamps(self, *args):
+        build(self, *args)
+        self._states = lamps  # they outlive the service, and are there before it starts
+
+    monkeypatch.setattr(lights.FakeController, "__init__", with_the_same_lamps)
+
     def start(text=None):
         if text is not None:
             rooms_file.write_text(text, encoding="utf-8")
-        states = dict(lights._fake_controller._states) if lights._fake_controller else {}
-        service = make_service(dataclasses.replace(settings, light_backend="fake"))
-        lights._fake_controller._states.update(states)  # the lamps outlive the service
-        return service
+        return make_service(dataclasses.replace(settings, light_backend="fake"))
     return start
 
 

@@ -20,7 +20,7 @@ OPERATIONS = {
     "light.decision": ("dispatcher", "system", "light", {
         "dim_kept_original": ["read_failed", "record_exists"], "dim_recorded": ["at_dim_level", "read_failed", "read_ok"],
         "dim_skipped_off": ["turned_off", "was_off"], "restore_without_read": ["read_failed", "state_unknown"],
-        "restored": ["within_tolerance"],
+        "restored": ["brightness_changed", "within_tolerance"],
         "skipped_manual_change": ["brightness_changed", "turned_off"], "skipped_was_off": ["was_off"],
     }),
     "light.result": ("dispatcher", "system", "light", {

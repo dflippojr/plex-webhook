@@ -173,10 +173,22 @@ class RestoreRecords:
                                   ("automation_room_owners", "trigger_room")):
                 conn.execute(f"UPDATE OR REPLACE {table} SET {column} = ? WHERE {column} = ?", (new_room, room))
 
+    def players(self):
+        """room -> its configured player, as set_players last stored them."""
+        with closing(self._connect()) as conn:
+            return {room: json.loads(player) for room, player in conn.execute("SELECT room, player FROM room_players")}
+
+    def set_players(self, players):
+        with WRITE_LOCK, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM room_players")
+            conn.executemany("INSERT INTO room_players VALUES (?, ?)",
+                             [(room, json.dumps(player)) for room, player in players.items()])
+
     def clear(self):
         """Forget everything; only for a dry run's own file."""
         with WRITE_LOCK, closing(self._connect()) as conn, conn:
-            for table in ("light_restore_records", "light_restore_details", "automation_room_owners"):
+            for table in ("light_restore_records", "light_restore_details", "automation_room_owners",
+                          "room_players"):
                 conn.execute(f"DELETE FROM {table}")
 
     def set_automation_owner(self, target_room, trigger_room):

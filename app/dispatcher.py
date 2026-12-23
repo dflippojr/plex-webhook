@@ -154,8 +154,8 @@ class PlaybackState:
         # Rooms that may still hold restore records: dimmed and not yet restored, including
         # before a restart, when the in-memory player state is gone but the records are not.
         self.pending_rooms: set[str] = set()
-        # room_key -> its configured player, as of the last init_room_gauges: a reload that renames the
-        # room is recognized by its player.
+        # room_key -> its configured player, as of the last valid rooms file (stored, so a restart knows
+        # it too): a renamed room is recognized by its player.
         self._players: dict[str, dict] = {}
         # Webhook handling and the expiry sweep both change player state.
         self._lock = threading.RLock()
@@ -165,6 +165,7 @@ class PlaybackState:
         try:
             self.pending_rooms.update(self.records.rooms_with_restore_records())
             self.pending_rooms.update(self.records.automation_sources())
+            self._players = self.records.players()
         except Exception:
             logger.warning("reason=restore_records_unavailable operation=load_pending")
 
@@ -189,9 +190,8 @@ class PlaybackState:
     def _settle_missing_rooms(self, context_factory):
         """Give every room that left the rooms file while its lights may be dimmed a path to its restore.
 
-        A renamed room (its player now resolves to another room; after a restart, one of its recorded
-        lights is configured there) hands its playback and records to the new room. A removed room that is
-        still playing keeps its normal expiry; one that is not is restored now.
+        A renamed room (its player now resolves to another room) hands its playback and records to the new
+        room. A removed room that is still playing keeps its normal expiry; one that is not is restored now.
         """
         registry, rooms = self.registry, self.registry.rooms
         players, self._players = self._players, {room: config["plex_clients"][0] for room, config in rooms.items()}
@@ -200,8 +200,12 @@ class PlaybackState:
         except Exception:
             logger.warning("reason=restore_records_unavailable operation=reload")
             recorded = {}
+        if self._players != players:
+            try:
+                self.records.set_players(self._players)
+            except Exception:
+                logger.warning("reason=restore_records_unavailable operation=store_players")
         missing = (players.keys() | recorded.keys() | self.active_clients.keys() | self.pending_rooms) - rooms.keys()
-        homes = {light["id"]: room for room in rooms for light in registry.lights_for(room)}
         context = context_factory() if missing and context_factory else None
         for room_key in sorted(missing):
             active = self.active_clients.get(room_key)
@@ -209,8 +213,6 @@ class PlaybackState:
             heir = match.room if match else None
             if heir is None and active:
                 continue
-            if heir is None:
-                heir = next((homes[light["id"]] for light in recorded.get(room_key, ()) if light["id"] in homes), None)
             was_pending = room_key in self.pending_rooms
             self.active_clients.pop(room_key, None)
             self.pending_rooms.discard(room_key)
@@ -517,7 +519,8 @@ class PlaybackState:
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
                 continue
-            was_off = False if reading.ok else None  # None: not known to be on
+            # None: not known to be on. A failed read does not undo that an earlier dim saw it on.
+            was_off = False if reading.ok else existing and existing["was_off"]
             warm = self._warm_target(reading, settings)
             if existing:  # a re-dim before the pending restore ran keeps the original values
                 decision, reason, restore = "dim_kept_original", "record_exists", existing["restore_percent"]
@@ -563,11 +566,14 @@ class PlaybackState:
     def _restore(self, room_key, room_lights, settings, context, action_id):
         """Put each recorded light back unless it was off, or changed by hand while dimmed.
 
-        Lights recorded under the room that a reload has since taken out of it are restored too.
+        Lights recorded under the room that a reload has since taken out of it are restored too, except
+        one whose new room is playing: that room's restore finds its record.
         """
-        listed = {light.get("id") for light in room_lights}
+        elsewhere = {light["id"] for room in self.registry.rooms if room != room_key and self.active_clients.get(room)
+                     for light in self.registry.lights_for(room)}
+        elsewhere.update(light.get("id") for light in room_lights)
         room_lights = [*room_lights, *(light for light in self.records.recorded_lights().get(room_key, ())
-                                       if light["id"] not in listed)]
+                                       if light["id"] not in elsewhere)]
         results, targets, unknown, levels, kelvins, cleared = [], [], [], {}, {}, []
         lights.prepare(room_lights)
         for light in room_lights:
@@ -579,10 +585,14 @@ class PlaybackState:
             dim, restore = record["dim_percent"], record["restore_percent"]
             restore_kelvin, dim_kelvin = record.get("restore_kelvin"), record.get("dim_kelvin")
             reading = lights.StateReading.failed()
+            # Whether the colour temperature is still the one the dim set, and not picked by hand.
+            colour_is_ours = False
             if record["was_off"]:
                 decision, reason = "skipped_was_off", "was_off"
             else:
                 reading = lights.read_state(light)
+                colour_is_ours = restore_kelvin is not None and (not reading.ok or reading.kelvin is not None and abs(
+                    reading.kelvin - dim_kelvin) <= MANUAL_CHANGE_TOLERANCE_KELVIN)
                 if not reading.ok:
                     decision = "restore_without_read"
                     reason = "state_unknown" if record["was_off"] is None else "read_failed"
@@ -590,6 +600,8 @@ class PlaybackState:
                     decision, reason = "skipped_manual_change", "turned_off"
                 elif abs(reading.brightness - dim) > MANUAL_CHANGE_TOLERANCE_PERCENT:
                     decision, reason = "skipped_manual_change", "brightness_changed"
+                    if colour_is_ours:  # the brightness picked by hand stays, the warm colour does not
+                        decision, restore = "restored", reading.brightness
                 else:
                     decision, reason = "restored", "within_tolerance"
             cleared.append(light_id)
@@ -602,9 +614,7 @@ class PlaybackState:
             # A light not known to be on, now or at the dim, gets the brightness command alone (#91, #211).
             (unknown if reason == "state_unknown" else targets).append(light)
             levels[light_id] = restore
-            # A colour picked by hand while dimmed stays; the brightness still goes back.
-            if restore_kelvin is not None and (not reading.ok or reading.kelvin is not None and
-                                               abs(reading.kelvin - dim_kelvin) <= MANUAL_CHANGE_TOLERANCE_KELVIN):
+            if colour_is_ours:  # else one picked by hand stays; the brightness still goes back
                 kelvins[light_id] = restore_kelvin
         applied = lights.apply_action("restore", targets, levels, **_colours(kelvins)) if targets else []
         unknown_applied = lights.apply_action("restore", unknown, levels, turn_on=False) if unknown else []

@@ -32,7 +32,8 @@ LIGHT_FAILURE_REASONS = {
 }
 # Per-light brightness decisions: outcome is the decision, reason the evidence behind it.
 LIGHT_DECISIONS = {
-    "restored": {"within_tolerance"},
+    # brightness_changed: by hand, so it stays and only the colour temperature the dim set goes back.
+    "restored": {"within_tolerance", "brightness_changed"},
     "skipped_manual_change": {"brightness_changed", "turned_off"},
     "skipped_was_off": {"was_off"},
     # state_unknown: the dim could not read the light either, so the restore never switches it on.

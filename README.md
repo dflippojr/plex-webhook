@@ -317,8 +317,8 @@ events, the light restore records and the [audit trail](docs/audit.md).
   upgrades as it did before: missing tables and indexes are created, the
   replaced seeding indexes are dropped, and `events.raw_truncated`,
   `events.attachments` and `audit_events.detail` are added if missing. Step 5
-  adds the `light_restore_details` table; pending restore records are kept and
-  work as before. Rows are kept. Webhook, audit and restore-record writes run no DDL.
+  adds the `light_restore_details` and `room_players` tables; pending restore
+  records are kept and work as before. Rows are kept. Webhook, audit and restore-record writes run no DDL.
 - **WAL.** Startup puts the file in WAL mode, so a reader (the audit CLI, a
   backup, `list` paused in a pager) never blocks a webhook or audit write. If
   the file cannot switch (another process holds it open, or it sits on a
@@ -351,7 +351,8 @@ events, the light restore records and the [audit trail](docs/audit.md).
   `plex_events.db` (see the media-tracker-sync note in `docs/audit.md`) needs
   that access too.
 - **Rollback.** An earlier release runs on the WAL file unchanged, pending restore
-  records included (it ignores `light_restore_details`). To convert the
+  records included (it ignores the two tables of step 5; do not do this during a
+  [dry run](#dry-run-a-rehearsal-that-changes-nothing)). To convert the
   file back to rollback-journal mode, stop the service and run, as uid 10001,
   `python -c "import sqlite3; print(sqlite3.connect('/path/to/plex-webhook/data/plex_events.db').execute('PRAGMA journal_mode=DELETE').fetchone()[0])"`
   (it prints `delete`). This release switches the file back to WAL on its next
@@ -476,6 +477,11 @@ reason=dry_run action=dim brand=hass id=light.example turn_on=True brightness=70
 
 To go live, unset it and recreate the container.
 
+**Do not roll back to an earlier release during a rehearsal.** A release from before
+`LIGHT_DRY_RUN` ignores the setting and controls the lights for real. To keep them
+untouched, stop the service, or empty `HASS_URL` and `HASS_TOKEN` (and the Govee and
+Tuya keys and `config/devices.secrets.yaml`) first.
+
 ### Reloading while a room is dimmed
 
 A `POST /rooms/reload`, or a restart with a changed `rooms.yaml`, always leaves a
@@ -483,14 +489,14 @@ dimmed light a way back:
 
 - **Room renamed** (its player now belongs to another room key): the playback, the
   restore records and any automation ownership move to the new key. The next
-  pause/stop restores the lights. After a restart the player is not known, so the room is
-  recognized by its lights.
+  pause/stop restores the lights.
 - **Light taken out of its room**: the room's restore still puts it back, using its
   configuration from when it was dimmed.
 - **Light moved to another room**: its original level moves with it. Whichever of the
   two rooms dimmed it last restores it.
-- **Room removed**: it is restored when its play expires (see below), or right away
-  if nothing is playing there.
+- **Room removed** (its player belongs to no room now): it is restored when its play
+  expires (see below), or right away if nothing is playing there, as after a restart.
+  A light that now belongs to a room that is playing waits for that room's restore.
 
 An invalid `rooms.yaml` at startup changes none of this until a valid reload.
 
@@ -605,8 +611,8 @@ Govee is already percent).
 - *On restore*, each recorded light is read again. If it is now off, or its brightness
   differs from the dim level by **more than 5 points**, it was changed by hand and is
   left alone; within 5 points (inclusive) it is set to its stored value. If that read
-  fails, what the last dim saw decides. A light it saw **on** is restored and switched on. A
-  light it could not read, or found off, gets the brightness command alone, so a light that
+  fails, what the dims before it saw decides. A light last seen **on** is restored and
+  switched on. A light that could not be read at all, or was last seen off, gets the brightness command alone, so a light that
   is off stays off (`restore_without_read/state_unknown`). The record is cleared after
   the decision.
 - *Colour temperature.* With `dim_color_temp_kelvin`, a dim also warms each light that
@@ -614,7 +620,8 @@ Govee is already percent).
   the light can go, and the restore puts the original back. A light showing a colour, or
   already as warm, is dimmed by brightness alone. If the colour was changed by hand while
   dimmed (more than 150 K from what the dim set), the restore leaves it and puts back only
-  the brightness.
+  the brightness. If the brightness was changed by hand, that stays and only the colour
+  goes back (`restored/brightness_changed`).
 - A light has one record, in the `light_restore_records` and `light_restore_details`
   tables of the SQLite database, so a restart between dim and restore still restores (the next
   pause/stop of that room's player triggers it).

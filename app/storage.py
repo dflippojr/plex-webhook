@@ -103,7 +103,7 @@ def _add_column(table, name, definition):
 
 
 def _create_restore_details(conn):
-    """What light_restore_records cannot hold; app.db.RestoreRecords pairs the two by ``recorded_at``.
+    """What light_restore_records cannot hold, and each room's player; app.db.RestoreRecords pairs records and details by ``recorded_at``.
 
     A table of its own, so an earlier release still runs on the file: it inserts
     light_restore_records rows by position, and a details row it left behind matches none of them.
@@ -118,6 +118,8 @@ def _create_restore_details(conn):
     light TEXT NOT NULL,
     PRIMARY KEY (room, light_id)
 )""")
+    # Each room's player as of the last valid rooms file, so a restart recognizes a renamed room.
+    conn.execute("CREATE TABLE IF NOT EXISTS room_players (room TEXT PRIMARY KEY, player TEXT NOT NULL)")
 
 
 # Migration N is MIGRATIONS[N - 1]; a file at user_version N has run 1..N. Never edit
