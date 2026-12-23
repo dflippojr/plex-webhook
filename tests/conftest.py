@@ -13,7 +13,7 @@ import pytest
 
 # Device credentials are read where they are used; none may leak in from the host.
 for _name in ("GOVEE_API_KEY", "TUYA_ACCESS_ID", "TUYA_ACCESS_KEY", "HASS_URL", "HASS_TOKEN", "WEBHOOK_TOKEN",
-              "LIGHT_BACKEND"):
+              "LIGHT_BACKEND", "LIGHT_DRY_RUN"):
     os.environ.pop(_name, None)
 
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -55,6 +55,7 @@ def real_light_backend(monkeypatch):
     from app import lights
 
     monkeypatch.setattr(lights, "_fake_controller", None)
+    monkeypatch.setattr(lights, "_rehearsal", None)
 
 
 ROOMS_YAML = """

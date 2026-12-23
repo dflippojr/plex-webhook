@@ -12,6 +12,7 @@ DEFAULT_RESTORE_PERCENT = 100
 # A play with no matching pause/stop and no usable media duration stops counting after this long.
 DEFAULT_PLAYBACK_IDLE_MINUTES = 6 * 60
 MAX_PLAYBACK_IDLE_MINUTES = 7 * 24 * 60
+MIN_DIM_KELVIN, MAX_DIM_KELVIN = 1000, 6500
 
 
 class PlayerMatch(NamedTuple):
@@ -51,7 +52,7 @@ def _key_path(path, key):
     if key in ("rooms", "plex_clients", "lights", "uuid", "title", "brand", "id", "name", "model",
                "dim_brightness_percent", "restore_brightness_percent", "switch_dp", "brightness_dp",
                "automations", "trigger", "room", "event", "target_room", "action",
-               "allowed_server_uuids", "playback_idle_minutes", "dim_media_types"):
+               "allowed_server_uuids", "playback_idle_minutes", "dim_media_types", "dim_color_temp_kelvin"):
         return str(key) if path == "$" else f"{path}.{key}"
     return f"{path}.[key]"
 
@@ -231,6 +232,7 @@ def _validate(data):
         clients = list(_entries(room, "plex_clients", path))
         for field in ("dim_brightness_percent", "restore_brightness_percent"):
             _integer(room, field, path, 1, 100)
+        _integer(room, "dim_color_temp_kelvin", path, MIN_DIM_KELVIN, MAX_DIM_KELVIN)
         _media_types(room, path)
         for client, client_path in clients:
             uuid = _string(client, "uuid", client_path)
@@ -365,10 +367,16 @@ class RoomRegistry:
         return isinstance(media_type, str) and media_type.strip().lower() in {value.strip().lower() for value in types}
 
     def settings_for(self, room_key: str) -> dict:
-        """Dim level and restore fallback in percent, with defaults for omitted fields."""
+        """Dim level and restore fallback in percent, with defaults for omitted fields.
+
+        ``dim_kelvin`` is there only when the room also dims to a colour temperature.
+        """
         room = self.rooms.get(room_key) or {}
-        return {"dim": room.get("dim_brightness_percent", DEFAULT_DIM_PERCENT),
-                "restore": room.get("restore_brightness_percent", DEFAULT_RESTORE_PERCENT)}
+        settings = {"dim": room.get("dim_brightness_percent", DEFAULT_DIM_PERCENT),
+                    "restore": room.get("restore_brightness_percent", DEFAULT_RESTORE_PERCENT)}
+        if "dim_color_temp_kelvin" in room:
+            settings["dim_kelvin"] = room["dim_color_temp_kelvin"]
+        return settings
 
     def lights_for(self, room_key: str) -> list:
         return self.rooms.get(room_key, {}).get("lights", [])

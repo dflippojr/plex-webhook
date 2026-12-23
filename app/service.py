@@ -41,13 +41,17 @@ DENIAL_AUDIT_LIMIT, DENIAL_AUDIT_WINDOW = 20, 60.0
 
 # With LIGHT_BACKEND=fake, the fake controller's commands go here, beside the database (DB_PATH).
 FAKE_RECORD_NAME = "fake_light_commands.jsonl"
+# With LIGHT_DRY_RUN, restore records go here instead of the database, and start empty: a rehearsal
+# neither uses up the record of a light that really is dimmed nor leaves one for a light that is not.
+DRY_RUN_RECORDS_NAME = "dry_run_records.db"
 
 
 class Service:
     def __init__(self, settings):
         self.settings = settings
         self.metrics = Metrics()
-        self.records = RestoreRecords(settings.db_path)
+        self.records = RestoreRecords(settings.db_path.with_name(DRY_RUN_RECORDS_NAME) if settings.light_dry_run
+                                      else settings.db_path)
         self.queue = ActionQueue(settings.dispatch_queue_limit)
         self.conn = None
         self.registry = None
@@ -76,12 +80,18 @@ class Service:
             logger.warning("reason=fake_light_backend: LIGHT_BACKEND=fake records light commands to %s and sends "
                            "none (see docs/ui-testing.md)", FAKE_RECORD_NAME)
         lights.configure(settings.devices_secrets_path, settings.light_read_timeout_s, settings.light_backend,
-                         settings.db_path.parent / FAKE_RECORD_NAME)
+                         settings.db_path.parent / FAKE_RECORD_NAME, settings.light_dry_run)
         self.registry = RoomRegistry(settings.rooms_config_path)
         self.conn = storage.open_database(settings.db_path)
+        if settings.light_dry_run:
+            logger.warning("reason=light_dry_run: LIGHT_DRY_RUN is on, so lights are read but never changed; "
+                           "each command is logged as reason=dry_run")
+            storage.open_database(self.records.path).close()
+            self.records.clear()
         self.playback = PlaybackState(self.registry, self.metrics, self.queue, self.records)
         self.playback.load_pending_rooms()
-        self.playback.init_room_gauges()
+        self.playback.init_room_gauges(
+            lambda: self.light_audit_context(audit.correlation_id(), None, "playback_expiry"))
         registry = self.registry
         self.record_audit(action="service.config_load", outcome=registry.load_outcome,
                           reason_code=registry.load_reason, correlation=audit.correlation_id(),

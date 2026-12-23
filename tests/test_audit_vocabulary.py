@@ -3,7 +3,7 @@ from app import audit, audit_cli, auth
 
 DENIED = ["auth_unconfigured", "invalid_credential", "missing_credential"]
 CONFIG_REJECTED = ["config_unavailable", "invalid_config"]
-LIGHT_FAILURES = ["brightness_only_unsupported", "hub_rejected", "invalid_entity_id", "library_unavailable",
+LIGHT_FAILURES = ["brightness_only_unsupported", "dry_run", "hub_rejected", "invalid_entity_id", "library_unavailable",
                   "light_off", "manual_change", "missing_credentials", "missing_model", "no_address", "no_record",
                   "request_failed", "send_error", "tuya_rejected", "unexpected_error", "unsupported_brand"]
 
@@ -18,8 +18,9 @@ OPERATIONS = {
         "unconfirmed": ["all_unconfirmed", "no_results", "some_unconfirmed"],
     }),
     "light.decision": ("dispatcher", "system", "light", {
-        "dim_kept_original": ["record_exists"], "dim_recorded": ["at_dim_level", "read_failed", "read_ok"],
-        "dim_skipped_off": ["was_off"], "restore_without_read": ["read_failed"], "restored": ["within_tolerance"],
+        "dim_kept_original": ["read_failed", "record_exists"], "dim_recorded": ["at_dim_level", "read_failed", "read_ok"],
+        "dim_skipped_off": ["turned_off", "was_off"], "restore_without_read": ["read_failed", "state_unknown"],
+        "restored": ["within_tolerance"],
         "skipped_manual_change": ["brightness_changed", "turned_off"], "skipped_was_off": ["was_off"],
     }),
     "light.result": ("dispatcher", "system", "light", {

@@ -47,6 +47,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -100,15 +101,18 @@ HASS_COMMAND_TIMEOUT_S = 5
 _secrets_cache = None
 
 
-def configure(secrets_path: Path, read_timeout_s: float, backend: str = "real", record_path=None) -> None:
+def configure(secrets_path: Path, read_timeout_s: float, backend: str = "real", record_path=None,
+              dry_run: bool = False) -> None:
     """Apply the service's settings; the device secrets are read again on next use.
 
     ``backend="fake"`` routes every brand to a new FakeController that appends its commands to
-    ``record_path`` (when given); anything else restores the real controllers.
+    ``record_path`` (when given); anything else restores the real controllers. ``dry_run`` puts
+    a DryRunController in front of whichever is selected.
     """
-    global SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache, _fake_controller
+    global SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache, _fake_controller, _rehearsal
     SECRETS_PATH, STATE_READ_TIMEOUT_S, _secrets_cache = Path(secrets_path), read_timeout_s, None
     _fake_controller = FakeController(record_path) if backend == "fake" else None
+    _rehearsal = {} if dry_run else None
 
 
 SENT_OUTCOMES = ("command_sent", "request_accepted_by_transport", "unconfirmed")
@@ -151,6 +155,10 @@ class StateReading:
     on: bool | None = None
     brightness: int | None = None  # percent, 1-100
     transport: str = "none"
+    # The colour temperature the light shows, and the warmest it can. None when it shows a colour
+    # or has no colour temperature; only the hub and the fake backend report one.
+    kelvin: int | None = None
+    min_kelvin: int | None = None
 
     @staticmethod
     def failed():
@@ -404,7 +412,8 @@ class GoveeController:
             _remember_addresses([device_id], {device_id: ip})
         return ip, "discovery" if ip else "none"
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
         return _guarded_apply("govee", self._apply, action, light, brightness, turn_on)
 
     def _apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
@@ -615,7 +624,8 @@ class TuyaController:
     the same device id.
     """
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
         return _guarded_apply("tuya", self._apply, action, light, brightness, turn_on)
 
     def _apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
@@ -773,11 +783,13 @@ class HassController:
     header never travels to another address.
     """
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
-        return _guarded_apply("hass", self._apply, action, light, brightness, turn_on)
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
+        def apply_hub(action, light, brightness, turn_on):
+            step = partial(self._try_hub, kelvin=kelvin) if kelvin else self._try_hub
+            return _apply_steps("hass", (("hub", step),), action, light, brightness, turn_on)
 
-    def _apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
-        return _apply_steps("hass", (("hub", self._try_hub),), action, light, brightness, turn_on)
+        return _guarded_apply("hass", apply_hub, action, light, brightness, turn_on)
 
     def read_state(self, light: dict, timeout: float) -> StateReading:
         """``GET /api/states/<entity_id>``. Never raises."""
@@ -832,9 +844,13 @@ class HassController:
         level = attributes.get("brightness") if isinstance(attributes, dict) else None
         if type(level) is not int or not 0 <= level <= HASS_BRIGHTNESS_MAX:
             return StateReading.failed()
-        return StateReading(True, True, hass_brightness_to_percent(level))
+        kelvin, warmest = (attributes.get(key) for key in ("color_temp_kelvin", "min_color_temp_kelvin"))
+        if attributes.get("color_mode") != "color_temp" or type(kelvin) is not int or kelvin <= 0:
+            kelvin = None  # brightness only, or a colour that a colour temperature could not put back
+        return StateReading(True, True, hass_brightness_to_percent(level), kelvin=kelvin,
+                            min_kelvin=warmest if kelvin and type(warmest) is int and warmest > 0 else None)
 
-    def _try_hub(self, light: dict, brightness: int, turn_on: bool = True) -> Attempt:
+    def _try_hub(self, light: dict, brightness: int, turn_on: bool = True, kelvin: int | None = None) -> Attempt:
         hub = self._hub()
         if hub is None:
             logger.info("hass[hub]: HASS_URL/HASS_TOKEN not set or not usable, skipping")
@@ -847,13 +863,17 @@ class HassController:
             # light.turn_on would switch an off light on; there is no brightness-only call.
             return Attempt("hub", "skipped", "brightness_only_unsupported", "environment")
 
+        body, progress = {"entity_id": entity_id, "brightness_pct": brightness}, ("turn", "brightness")
+        if kelvin is not None:
+            body["color_temp_kelvin"] = kelvin
+            progress += ("color_temp",)
         try:
             import requests
 
             url, token = hub
             response = requests.post(f"{url}/api/services/light/turn_on",
                                      headers={"Authorization": f"Bearer {token}"},
-                                     json={"entity_id": entity_id, "brightness_pct": brightness},
+                                     json=body,
                                      timeout=HASS_COMMAND_TIMEOUT_S, allow_redirects=False)
         except Exception:
             logger.warning("reason=hub_request_failed brand=hass operation=apply id=%s", entity_id)
@@ -863,7 +883,7 @@ class HassController:
                            entity_id, response.status_code)
             return Attempt("hub", "failed", "hub_rejected", "environment")
         # The hub took the service call; that is not proof the bulb changed.
-        return Attempt("hub", "request_accepted_by_transport", "hub_accepted", "environment", ("turn", "brightness"))
+        return Attempt("hub", "request_accepted_by_transport", "hub_accepted", "environment", progress)
 
 
 # --- dispatch table ---------------------------------------------------------
@@ -876,8 +896,13 @@ class LightController(Protocol):
     Neither method raises: ``apply`` returns one LightResult per light and ``read_state`` one StateReading.
     """
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
-        """Act on one light; the result says what was attempted and how far it got."""
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
+        """Act on one light; the result says what was attempted and how far it got.
+
+        ``kelvin`` is a colour temperature to set as well. The dispatcher passes one only for a light
+        whose reading reported one, so a controller that never reports it may ignore it.
+        """
 
     def read_state(self, light: dict, timeout: float) -> StateReading:
         """The light's current state, or StateReading.failed() when it cannot be read."""
@@ -889,7 +914,8 @@ class NullController:
     def read_state(self, light: dict, timeout: float) -> StateReading:
         return StateReading.failed()
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
         logger.warning(
             "reason=controller_unavailable brand=unknown operation=apply action=%s id=%s",
             diagnostic_action(action), light.get("id"),
@@ -910,6 +936,7 @@ class FakeController:
         self.record_path = Path(record_path) if record_path is not None else None
         self.commands = []
         self._states = {}
+        self._kelvins = {}  # lights given a colour temperature; a test sets one to make a light support it
         self._lock = threading.Lock()
 
     @staticmethod
@@ -919,15 +946,21 @@ class FakeController:
     def read_state(self, light: dict, timeout: float) -> StateReading:
         with self._lock:
             on, brightness = self._states.get(self._key(light), (True, 100))
-        return StateReading(True, on, brightness)
+            kelvin = self._kelvins.get(self._key(light))
+        return StateReading(True, on, brightness, kelvin=kelvin if on else None)
 
-    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True) -> LightResult:
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
         brand, level = _brand_of(light), _level(action, brightness)
         command = {"action": diagnostic_action(action), "brand": brand, "id": light.get("id"),
                    "brightness": level, "turn_on": bool(turn_on)}
+        if kelvin is not None:
+            command["color_temp_kelvin"] = kelvin
         with self._lock:
             on, _ = self._states.get(self._key(light), (True, 100))
             self._states[self._key(light)] = (on or command["turn_on"], level)
+            if kelvin is not None:
+                self._kelvins[self._key(light)] = kelvin
             self.commands.append(command)
             self._write(command)
         logger.info("reason=fake_light_command brand=%s action=%s id=%s brightness=%d turn_on=%s",
@@ -943,6 +976,39 @@ class FakeController:
                 f.write(json.dumps(command, default=str) + "\n")
         except OSError:
             logger.warning("reason=fake_record_failed operation=apply")
+
+
+class DryRunController:
+    """LIGHT_DRY_RUN: reads the light through its real controller, but only logs what it would be told.
+
+    ``rehearsal`` (key -> what the light really read, and what it would show had the commands been
+    sent) outlives the instance, so a rehearsed restore finds the level the rehearsed dim set. Once
+    the light really changes, by hand say, its real state counts again.
+    """
+
+    def __init__(self, controller, rehearsal: dict):
+        self._controller, self._rehearsal = controller, rehearsal
+
+    def read_state(self, light: dict, timeout: float) -> StateReading:
+        real = self._controller.read_state(light, timeout)
+        if not real.ok:
+            return real
+        before, shown = self._rehearsal.get(FakeController._key(light), (None, None))
+        if real != before:
+            before = shown = real
+        self._rehearsal[FakeController._key(light)] = before, shown
+        return shown
+
+    def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
+              kelvin: int | None = None) -> LightResult:
+        brand, level, key = _brand_of(light), _level(action, brightness), FakeController._key(light)
+        before, shown = self._rehearsal.get(key, (None, StateReading.failed()))
+        logger.info("reason=dry_run action=%s brand=%s id=%s turn_on=%s brightness=%s->%d color_temp_kelvin=%s->%s "
+                    "(nothing sent)", diagnostic_action(action), brand, light.get("id"), bool(turn_on),
+                    shown.brightness, level, shown.kelvin, kelvin or shown.kelvin)
+        if before is not None:
+            self._rehearsal[key] = before, replace(shown, brightness=level, kelvin=kelvin or shown.kelvin)
+        return skipped_result(light, "dry_run")
 
 
 # Any of these set non-empty means real device credentials are loaded.
@@ -983,12 +1049,18 @@ _controllers: dict[str, LightController] = {
 _null_controller: LightController = NullController()
 # Set by configure() when LIGHT_BACKEND=fake; then it serves every brand in _controllers.
 _fake_controller: FakeController | None = None
+# Set by configure() for a dry run; every controller that could send something is then wrapped.
+_rehearsal: dict | None = None
 
 
 def get_controller(brand: str) -> LightController:
-    if _fake_controller is not None and brand in _controllers:
-        return _fake_controller
-    return _controllers.get(brand, _null_controller)
+    """The only way to a controller, so a dry run has one place to hold every command back."""
+    controller = _controllers.get(brand, _null_controller)
+    if controller is _null_controller:
+        return controller
+    if _fake_controller is not None:
+        controller = _fake_controller
+    return controller if _rehearsal is None else DryRunController(controller, _rehearsal)
 
 
 def prepare(room_lights: list) -> None:
@@ -1016,18 +1088,20 @@ def read_state(light: dict, timeout: float | None = None) -> StateReading:
     return reading if isinstance(reading, StateReading) else StateReading.failed()
 
 
-def apply_action(action: str, lights: list, brightness=None, turn_on: bool = True) -> list:
+def apply_action(action: str, lights: list, brightness=None, turn_on: bool = True, kelvin=None) -> list:
     """Apply to every light in order; one failure never stops the rest. Returns LightResults.
 
     ``brightness`` is a percent for all lights, or a dict of light id -> percent.
     ``turn_on=False`` sends the brightness command alone, for a light that may be off.
+    ``kelvin`` is a dict of light id -> colour temperature for the lights that also get one.
     """
     prepare(lights)
     results = []
     for light in lights:
         level = brightness.get(light.get("id")) if isinstance(brightness, dict) else brightness
+        colour = {"kelvin": kelvin[light.get("id")]} if kelvin and light.get("id") in kelvin else {}
         try:
-            result = get_controller(light.get("brand")).apply(action, light, level, turn_on)
+            result = get_controller(light.get("brand")).apply(action, light, level, turn_on, **colour)
         except Exception:
             result = None
         if not isinstance(result, LightResult):

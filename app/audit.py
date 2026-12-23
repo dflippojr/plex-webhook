@@ -28,17 +28,19 @@ LIGHT_FAILURE_REASONS = {
     "unsupported_brand", "missing_credentials", "missing_model", "no_address", "library_unavailable",
     "send_error", "request_failed", "tuya_rejected", "unexpected_error",
     "hub_rejected", "invalid_entity_id", "brightness_only_unsupported",
-    "light_off", "manual_change", "no_record",
+    "light_off", "manual_change", "no_record", "dry_run",
 }
 # Per-light brightness decisions: outcome is the decision, reason the evidence behind it.
 LIGHT_DECISIONS = {
     "restored": {"within_tolerance"},
     "skipped_manual_change": {"brightness_changed", "turned_off"},
     "skipped_was_off": {"was_off"},
-    "restore_without_read": {"read_failed"},
+    # state_unknown: the dim could not read the light either, so the restore never switches it on.
+    "restore_without_read": {"read_failed", "state_unknown"},
     "dim_recorded": {"read_ok", "read_failed", "at_dim_level"},
-    "dim_skipped_off": {"was_off"},
-    "dim_kept_original": {"record_exists"},
+    # turned_off: a re-dim found a light off that an earlier dim had dimmed.
+    "dim_skipped_off": {"was_off", "turned_off"},
+    "dim_kept_original": {"record_exists", "read_failed"},
 }
 # Admin-route denials, in the order main.py pre-creates their metric labels.
 DENIAL_REASONS = ("auth_unconfigured", "missing_credential", "invalid_credential")
@@ -88,7 +90,7 @@ OPERATIONS = {
 LIGHT_REQUESTS = {"dim", "restore"}
 LIGHT_TRANSPORTS = {"lan", "local", "cloud", "hub", "none"}
 LIGHT_CREDENTIAL_SOURCES = {"none", "environment", "device_config"}
-LIGHT_STEPS = ("turn", "brightness")
+LIGHT_STEPS = ("turn", "brightness", "color_temp")
 LABEL_LIMIT = 128
 CHANGE_PATHS = {"rooms", "rooms.count", "rooms.plex_clients", "rooms.lights", "rooms.other"}
 DETAIL_ACTIONS = {"light.action_queued", "light.result", "light.decision", "light.action_summary"}
@@ -198,6 +200,9 @@ def clean_detail(action, detail):
         for key in ("dim_percent", "restore_percent", "observed_percent"):
             value = detail.get(key)
             cleaned[key] = None if value is None else _number(value, 100)
+        for key in ("dim_kelvin", "restore_kelvin", "observed_kelvin"):  # only when a colour temperature is involved
+            if detail.get(key) is not None:
+                cleaned[key] = _number(detail[key], 100_000)
     else:
         cleaned["counts"] = {
             _choice(key, result_outcomes): _number(value, 10 ** 6) for key, value in dict(detail["counts"]).items()

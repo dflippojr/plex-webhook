@@ -28,6 +28,8 @@ LIGHT_OUTCOMES = set(audit.OPERATIONS["light.result"][3])
 
 # A light further than this many percentage points from the dim level was changed by hand.
 MANUAL_CHANGE_TOLERANCE_PERCENT = 5
+# The same for colour temperature; bulbs round it to their own steps.
+MANUAL_CHANGE_TOLERANCE_KELVIN = 150
 
 # A play that reports its media duration expires this long after the remaining runtime.
 DURATION_GRACE_SECONDS = 5 * 60
@@ -104,6 +106,11 @@ def _record_queued(context, room_key, action, action_id, room_lights, level):
                       "brightness": level} for light in room_lights])
 
 
+def _colours(kelvins):
+    """apply_action's optional colour argument: light id -> kelvin, left out when no light needs one."""
+    return {"kelvin": kelvins} if kelvins else {}
+
+
 def _summarize(results):
     """Room-level outcome from per-light evidence; sent/accepted is never physical verification."""
     if not results:
@@ -147,6 +154,9 @@ class PlaybackState:
         # Rooms that may still hold restore records: dimmed and not yet restored, including
         # before a restart, when the in-memory player state is gone but the records are not.
         self.pending_rooms: set[str] = set()
+        # room_key -> its configured player, as of the last init_room_gauges: a reload that renames the
+        # room is recognized by its player.
+        self._players: dict[str, dict] = {}
         # Webhook handling and the expiry sweep both change player state.
         self._lock = threading.RLock()
 
@@ -158,19 +168,71 @@ class PlaybackState:
         except Exception:
             logger.warning("reason=restore_records_unavailable operation=load_pending")
 
-    def init_room_gauges(self):
-        """Export every configured room so dashboards see 0 after a restart, not a stale pre-restart value.
+    def init_room_gauges(self, context_factory: Callable | None = None):
+        """Follow a (re)loaded rooms file: settle the rooms it no longer has, and export every configured room.
 
-        A reload also drops the series of rooms it removed or renamed, so they never show a phantom session.
+        Dashboards see 0 after a restart, not a stale pre-restart value. A reload also drops the series
+        of rooms it removed or renamed, so they never show a phantom session. ``context_factory`` returns
+        the AuditContext (or None) for the restores of removed rooms.
         """
         gauge = self.metrics.room_active_sessions
         with self._lock:
+            if self.registry.load_outcome == "activated":  # else nothing says which rooms still exist
+                self._settle_missing_rooms(context_factory)
             rooms = self.registry.rooms
             exported = {sample.labels["room"] for metric in gauge.collect() for sample in metric.samples}
             for room_key in exported - rooms.keys():
                 gauge.remove(room_key)
             for room_key in rooms:
                 gauge.labels(room=room_key).set(len(self.active_clients.get(room_key, ())))
+
+    def _settle_missing_rooms(self, context_factory):
+        """Give every room that left the rooms file while its lights may be dimmed a path to its restore.
+
+        A renamed room (its player now resolves to another room; after a restart, one of its recorded
+        lights is configured there) hands its playback and records to the new room. A removed room that is
+        still playing keeps its normal expiry; one that is not is restored now.
+        """
+        registry, rooms = self.registry, self.registry.rooms
+        players, self._players = self._players, {room: config["plex_clients"][0] for room, config in rooms.items()}
+        try:
+            recorded = self.records.recorded_lights()
+        except Exception:
+            logger.warning("reason=restore_records_unavailable operation=reload")
+            recorded = {}
+        missing = (players.keys() | recorded.keys() | self.active_clients.keys() | self.pending_rooms) - rooms.keys()
+        homes = {light["id"]: room for room in rooms for light in registry.lights_for(room)}
+        context = context_factory() if missing and context_factory else None
+        for room_key in sorted(missing):
+            active = self.active_clients.get(room_key)
+            match = registry.match_player({"Player": players.get(room_key)})
+            heir = match.room if match else None
+            if heir is None and active:
+                continue
+            if heir is None:
+                heir = next((homes[light["id"]] for light in recorded.get(room_key, ()) if light["id"] in homes), None)
+            was_pending = room_key in self.pending_rooms
+            self.active_clients.pop(room_key, None)
+            self.pending_rooms.discard(room_key)
+            unlisted_uuid = self.activating_uuids.pop(room_key, None)
+            if heir is None:
+                work = (self._restore_missing, room_key, context)
+            else:
+                work = (self.records.move_room, room_key, heir)
+                if active:
+                    self.active_clients.setdefault(heir, {}).update(active)
+                    if unlisted_uuid:
+                        self.activating_uuids[heir] = unlisted_uuid
+                if active or was_pending:
+                    self.pending_rooms.add(heir)
+            # On the worker, so it follows every dim that was queued under the old key. No queue key:
+            # a second reload must not replace the first one's move.
+            self.queue.submit(*work, on_drop=lambda reason, deadline=None, room=room_key: self._dropped(room, reason))
+
+    def _restore_missing(self, room_key, context):
+        """Restore a removed room, and the rooms its automations dimmed, if anything is still recorded."""
+        if room_key in self.records.recorded_lights() or self.records.automation_targets(room_key):
+            self.dispatch_lifecycle(room_key, "restore", context)
 
     def _set_room_gauge(self, room_key, active):
         """Only configured rooms get a series; a room a reload removed keeps its players but not its gauge."""
@@ -404,57 +466,103 @@ class PlaybackState:
         _record(context, "light.action_summary", outcome, reason, room_key, action, action_id, counts=counts)
 
     def _decide(self, context, room_key, light, request, action_id, decision, reason, settings, restore=None,
-                observed=None):
-        """One per-light brightness decision: counted always, audited when the action is."""
+                observed=None, **kelvins):
+        """One per-light decision: counted always, audited when the action is. ``kelvins`` are the
+        colour temperatures it involves (dim_kelvin, restore_kelvin, observed_kelvin), if any."""
         self.metrics.light_decisions.labels(room=room_key, decision=decision).inc()
         _record(context, "light.decision", decision, reason, light.get("id"), request, action_id,
                 brand=_text(light.get("brand")), dim_percent=settings["dim"], restore_percent=restore,
-                observed_percent=observed)
+                observed_percent=observed,
+                **{key: value for key, value in kelvins.items() if value is not None})
+
+    @staticmethod
+    def _warm_target(reading, settings):
+        """The colour temperature a dim sets, or None to leave the colour alone.
+
+        Only a light that shows a colour temperature now can be warmed, since only that can be put
+        back exactly; one that is already as warm is not made cooler.
+        """
+        target = settings.get("dim_kelvin")
+        if target is None or reading.kelvin is None:
+            return None
+        target = max(target, reading.min_kelvin or target)
+        return target if target < reading.kelvin else None
 
     def _dim(self, room_key, room_lights, settings, context, action_id):
-        """Record each light's own brightness, then dim the ones that are on. Never turns a light on.
+        """Record what each light was, then dim the ones that are on. Never turns a light on.
 
-        A light whose state could not be read may be off, so it gets the brightness command alone.
+        Every light is read first, also on a re-dim: one that is off stays off. A light whose state
+        could not be read may be off, so it gets the brightness command alone.
         """
         records = self.records
-        dim, results, targets, unread = settings["dim"], [], [], []
+        dim, results, targets, unread, kelvins, earlier = settings["dim"], [], [], [], {}, {}
         lights.prepare(room_lights)  # one Govee discovery scan serves the reads and the commands
         for light in room_lights:
             light_id = _text(light.get("id"))
             existing = records.get_restore_record(room_key, light_id)
-            reading = None if existing else lights.read_state(light)
-            was_off = existing["was_off"] if existing else reading.ok and not reading.on
-            if was_off:
-                if not existing:
-                    records.put_restore_record(room_key, light_id, True, None, dim)
+            if existing and existing["was_off"]:
                 self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
                 continue
-            if existing:  # a re-dim before the pending restore ran keeps the original value
-                self._decide(context, room_key, light, "dim", action_id, "dim_kept_original", "record_exists",
-                             settings, existing["restore_percent"])
-                # A newer automation or the target's own playback changes the expected level,
-                # while preserving the brightness from before the first dim.
-                records.put_restore_record(room_key, light_id, False, existing["restore_percent"], dim)
-                targets.append(light)
+            reading = lights.read_state(light)
+            if reading.ok and not reading.on:
+                if existing:  # switched off by hand since the last dim: keep what it was, but it may stay off
+                    self._remember(room_key, light, None, existing)
+                    self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "turned_off", settings,
+                                 existing["restore_percent"])
+                else:
+                    records.put_restore_record(room_key, light_id, True, None, dim, light=light)
+                    self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
+                results.append(lights.skipped_result(light, "light_off"))
                 continue
-            restore, reason = (reading.brightness, "read_ok") if reading.ok else (settings["restore"], "read_failed")
-            if restore == dim:  # a stored value equal to the dim level could never undo the dim
-                restore, reason = settings["restore"], "at_dim_level"
-            if restore != dim:
-                records.put_restore_record(room_key, light_id, False, restore, dim)
-            self._decide(context, room_key, light, "dim", action_id, "dim_recorded", reason, settings, restore,
-                         reading.brightness)
+            was_off = False if reading.ok else None  # None: not known to be on
+            warm = self._warm_target(reading, settings)
+            if existing:  # a re-dim before the pending restore ran keeps the original values
+                decision, reason, restore = "dim_kept_original", "record_exists", existing["restore_percent"]
+                if not reading.ok:
+                    reason = "read_failed"
+                earlier[light_id] = light, was_off, existing
+            else:
+                decision = "dim_recorded"
+                restore, reason = (reading.brightness, "read_ok") if reading.ok else (settings["restore"], "read_failed")
+                if restore == dim:  # a stored value equal to the dim level could never undo the dim
+                    restore, reason = settings["restore"], "at_dim_level"
+            # A newer automation or the room's own playback changes the expected level and colour,
+            # while the record keeps what the light was before the first dim that touched each.
+            record = {"was_off": was_off, "restore_percent": restore, "dim_percent": dim}
+            colour = {key: (existing or {}).get(key) for key in ("restore_kelvin", "dim_kelvin")}
+            if warm is not None:
+                colour = {"restore_kelvin": colour["restore_kelvin"] or reading.kelvin, "dim_kelvin": warm}
+                kelvins[light_id] = warm
+            if existing or restore != dim or warm is not None:
+                self._remember(room_key, light, was_off, {**record, **colour})
+            self._decide(context, room_key, light, "dim", action_id, decision, reason, settings, restore,
+                         reading.brightness, observed_kelvin=reading.kelvin, **colour)
             (targets if reading.ok else unread).append(light)
-        applied = lights.apply_action("dim", targets, dim) if targets else []
+        applied = lights.apply_action("dim", targets, dim, **_colours(kelvins)) if targets else []
         unread_applied = lights.apply_action("dim", unread, dim, turn_on=False) if unread else []
         if not isinstance(applied, list) or not isinstance(unread_applied, list):
             return None
+        for result in applied + unread_applied:
+            # A re-dim that could not be tried left the light at the level set before.
+            if result.outcome == "skipped" and result.reason != "dry_run" and result.target_id in earlier:
+                self._remember(room_key, *earlier[result.target_id])
         return results + applied + unread_applied
 
+    def _remember(self, room_key, light, was_off, record):
+        self.records.put_restore_record(
+            room_key, _text(light.get("id")), was_off, record["restore_percent"], record["dim_percent"], light=light,
+            restore_kelvin=record.get("restore_kelvin"), dim_kelvin=record.get("dim_kelvin"))
+
     def _restore(self, room_key, room_lights, settings, context, action_id):
-        """Put each recorded light back unless it was off, or changed by hand while dimmed."""
-        results, targets, levels, cleared = [], [], {}, []
+        """Put each recorded light back unless it was off, or changed by hand while dimmed.
+
+        Lights recorded under the room that a reload has since taken out of it are restored too.
+        """
+        listed = {light.get("id") for light in room_lights}
+        room_lights = [*room_lights, *(light for light in self.records.recorded_lights().get(room_key, ())
+                                       if light["id"] not in listed)]
+        results, targets, unknown, levels, kelvins, cleared = [], [], [], {}, {}, []
         lights.prepare(room_lights)
         for light in room_lights:
             light_id = _text(light.get("id"))
@@ -463,13 +571,15 @@ class PlaybackState:
                 results.append(lights.skipped_result(light, "no_record"))
                 continue
             dim, restore = record["dim_percent"], record["restore_percent"]
+            restore_kelvin, dim_kelvin = record.get("restore_kelvin"), record.get("dim_kelvin")
+            reading = lights.StateReading.failed()
             if record["was_off"]:
-                decision, reason, observed = "skipped_was_off", "was_off", None
+                decision, reason = "skipped_was_off", "was_off"
             else:
                 reading = lights.read_state(light)
-                observed = reading.brightness
                 if not reading.ok:
-                    decision, reason = "restore_without_read", "read_failed"
+                    decision = "restore_without_read"
+                    reason = "state_unknown" if record["was_off"] is None else "read_failed"
                 elif not reading.on:
                     decision, reason = "skipped_manual_change", "turned_off"
                 elif abs(reading.brightness - dim) > MANUAL_CHANGE_TOLERANCE_PERCENT:
@@ -478,17 +588,25 @@ class PlaybackState:
                     decision, reason = "restored", "within_tolerance"
             cleared.append(light_id)
             self._decide(context, room_key, light, "restore", action_id, decision, reason, {**settings, "dim": dim},
-                         restore, observed)
-            if decision in ("restored", "restore_without_read"):
-                targets.append(light)
-                levels[light_id] = restore
-            else:
+                         restore, reading.brightness, dim_kelvin=dim_kelvin, restore_kelvin=restore_kelvin,
+                         observed_kelvin=reading.kelvin)
+            if decision not in ("restored", "restore_without_read"):
                 results.append(lights.skipped_result(light, "light_off" if record["was_off"] else "manual_change"))
-        applied = lights.apply_action("restore", targets, levels) if targets else []
+                continue
+            # A light not known to be on, now or at the dim, gets the brightness command alone (#91, #211).
+            (unknown if reason == "state_unknown" else targets).append(light)
+            levels[light_id] = restore
+            # A colour picked by hand while dimmed stays; the brightness still goes back.
+            if restore_kelvin is not None and (not reading.ok or reading.kelvin is not None and
+                                               abs(reading.kelvin - dim_kelvin) <= MANUAL_CHANGE_TOLERANCE_KELVIN):
+                kelvins[light_id] = restore_kelvin
+        applied = lights.apply_action("restore", targets, levels, **_colours(kelvins)) if targets else []
+        unknown_applied = lights.apply_action("restore", unknown, levels, turn_on=False) if unknown else []
         # Clear records only after the commands: a failure earlier in the loop keeps every record for a retry.
         for light_id in cleared:
             self.records.delete_restore_record(room_key, light_id)
-        return results + applied if isinstance(applied, list) else None
+        reported = isinstance(applied, list) and isinstance(unknown_applied, list)
+        return results + applied + unknown_applied if reported else None
 
     def apply(self, room_key: str, action: str, room_lights=None, audit_context=None, action_id=None, settings=None,
               automation_source=None):

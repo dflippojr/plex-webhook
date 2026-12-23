@@ -102,6 +102,24 @@ def _add_column(table, name, definition):
     return step
 
 
+def _create_restore_details(conn):
+    """What light_restore_records cannot hold; app.db.RestoreRecords pairs the two by ``recorded_at``.
+
+    A table of its own, so an earlier release still runs on the file: it inserts
+    light_restore_records rows by position, and a details row it left behind matches none of them.
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS light_restore_details (
+    room TEXT NOT NULL,
+    light_id TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    state_known INTEGER NOT NULL CHECK(state_known IN (0, 1)),
+    restore_kelvin INTEGER,
+    dim_kelvin INTEGER,
+    light TEXT NOT NULL,
+    PRIMARY KEY (room, light_id)
+)""")
+
+
 # Migration N is MIGRATIONS[N - 1]; a file at user_version N has run 1..N. Never edit
 # or reorder a released step, including the DDL above that step 1 runs: append a new one.
 # Steps 2-4 are the column checks that ran on every open before versioning, so a file
@@ -112,6 +130,7 @@ MIGRATIONS = (
     _add_column("events", "raw_truncated", "INTEGER NOT NULL DEFAULT 0"),
     _add_column("events", "attachments", "TEXT"),
     _add_column("audit_events", "detail", "TEXT"),
+    _create_restore_details,
 )
 
 

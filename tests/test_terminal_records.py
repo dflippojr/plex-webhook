@@ -153,7 +153,8 @@ def test_off_light_writes_its_record_before_the_decision_and_only_on_a_fresh_rea
     world.state["a"] = OFF
     calls = []
     put, decide = restore_records.put_restore_record, playback._decide
-    monkeypatch.setattr(restore_records, "put_restore_record", lambda *args: (calls.append(("put", args[1:])), put(*args))[1])
+    monkeypatch.setattr(restore_records, "put_restore_record", lambda *args, **details: (calls.append(("put", args[1:])),
+                                                                                     put(*args, **details))[1])
     monkeypatch.setattr(playback, "_decide", lambda *args, **kwargs: (calls.append(("decide", args[5])),
                                                                          decide(*args, **kwargs))[1])
     for _ in range(2):

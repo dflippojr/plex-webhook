@@ -330,8 +330,9 @@ def test_first_upgrade_starts_on_the_existing_schema_while_a_reader_holds_the_fi
     from app import storage
 
     path = tmp_path / "legacy.db"
-    _legacy_database(path, MASTER_SCHEMA)  # version 0, rollback journal: the first start after #180
+    _legacy_database(path, MASTER_SCHEMA)  # version 0, rollback journal
     with sqlite3.connect(path) as conn:
+        storage._create_restore_details(conn)  # everything the pending steps would add is there already
         before = _snapshot(conn)
     conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
@@ -368,6 +369,9 @@ def test_sync_stays_full_unless_the_file_is_in_wal_on_startup_and_later_connecti
     restore_records = db.RestoreRecords(path)
     path.parent.mkdir()
     _legacy_database(path, MASTER_SCHEMA)
+    with sqlite3.connect(path) as conn:
+        storage._create_restore_details(conn)
+    conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
     later = []
     connect = storage.connect
@@ -405,11 +409,15 @@ def test_sync_stays_full_unless_the_file_is_in_wal_on_startup_and_later_connecti
         service.close()
 
 
-def test_first_upgrade_that_must_add_a_column_fails_while_a_reader_holds_the_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schema", [MASTER_SCHEMA, OLD_SCHEMA], ids=["needs-a-table", "needs-columns-too"])
+def test_first_upgrade_that_must_add_a_column_fails_while_a_reader_holds_the_file(tmp_path, monkeypatch, schema):
     from app import storage
 
     path = tmp_path / "old.db"
-    _legacy_database(path, OLD_SCHEMA)  # missing columns master added at start, which needs the write lock
+    _legacy_database(path, schema)  # missing what the pending steps add, which needs the write lock
+    with sqlite3.connect(path) as conn:
+        before = _columns(conn, "events"), _columns(conn, "light_restore_details")
+    conn.close()
     monkeypatch.setattr(storage, "BUSY_TIMEOUT_S", 0.05)
     reader = _hold_read_lock(path)
     try:
@@ -419,8 +427,42 @@ def test_first_upgrade_that_must_add_a_column_fails_while_a_reader_holds_the_fil
         reader.close()
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (0,)
-        assert "raw_truncated" not in _columns(conn, "events")
+        assert (_columns(conn, "events"), _columns(conn, "light_restore_details")) == before
+        assert before[1] == set()
     conn.close()
+
+
+def test_upgrade_keeps_pending_records_while_a_reader_holds_the_wal_file(tmp_path):
+    """The live file: at version 4, in WAL mode, with a room dimmed and the audit CLI open."""
+    path = tmp_path / "live.db"
+    _legacy_database(path, MASTER_SCHEMA)
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA user_version = 4")
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.close()
+    reader = _hold_read_lock(path)
+    try:
+        storage.open_database(path).close()
+    finally:
+        reader.close()
+    restore_records = db.RestoreRecords(path)
+    assert restore_records.get_restore_record("room_a", "light-1") == {
+        "was_off": False, "restore_percent": 80, "dim_percent": 20}
+    assert restore_records.recorded_lights() == {"room_a": [{"id": "light-1"}]}
+
+
+def test_an_earlier_release_still_writes_restore_records_after_the_upgrade(tmp_path):
+    """A rollback: its statements still work, and what it wrote never picks up stale details."""
+    path = tmp_path / "rolled-back.db"
+    storage.open_database(path).close()
+    restore_records = db.RestoreRecords(path)
+    restore_records.put_restore_record("room_a", "light-1", None, 80, 20, restore_kelvin=4000, dim_kelvin=2200)
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT OR REPLACE INTO light_restore_records VALUES (?, ?, ?, ?, ?, ?)",
+                     ("room_a", "light-1", 0, 60, 20, "2026-01-01T00:00:00+00:00"))
+    conn.close()
+    assert restore_records.get_restore_record("room_a", "light-1") == {
+        "was_off": False, "restore_percent": 60, "dim_percent": 20}
 
 
 def test_a_failing_migration_step_leaves_the_file_at_the_previous_version(tmp_path, monkeypatch):

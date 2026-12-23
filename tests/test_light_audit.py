@@ -225,7 +225,9 @@ def test_reload_after_enqueue_does_not_change_queued_targets(client, real_lights
     gate.set()
     drain()
     results = [r for r in rows(client) if r["action"] == "light.result"]
-    assert [r["target_id"] for r in results] == ["AA:BB", "NEW"]
+    # The light the reload took out of the room was dimmed, so the room's restore still puts it back (#212).
+    assert [(r["target_id"], r["detail"]["request"]) for r in results] == [
+        ("AA:BB", "dim"), ("NEW", "restore"), ("AA:BB", "restore")]
     queued = [r for r in rows(client) if r["action"] == "light.action_queued"]
     assert [t["id"] for r in queued for t in r["detail"]["targets"]] == ["AA:BB", "NEW"]
 
