@@ -151,6 +151,20 @@ def test_a_redim_that_could_not_be_sent_keeps_the_level_the_lamp_was_left_at(sta
     assert lamp("lamp-b") == (True, 100)
 
 
+def test_a_lamp_the_dim_could_not_be_sent_to_is_not_restored(start, unreadable, monkeypatch):
+    """It happens to be at the dim level by hand: with nothing sent, there is nothing to put back."""
+    service = start(one_room())
+    set_lamp("lamp-a", True, 20)
+    unreadable()
+    with monkeypatch.context() as patch:
+        patch.setattr(lights.FakeController, "apply", lambda self, action, light, *_, **__: (
+            lights.skipped_result(light, "brightness_only_unsupported")))
+        send(service, "media.play")
+    unreadable(False)
+    send(service, "media.stop")
+    assert lamp("lamp-a") == (True, 20) and commands("lamp-a") == []
+
+
 # --- #211: a lamp whose state was never known is not switched on by a restore ------
 
 
@@ -317,6 +331,27 @@ def test_a_removed_automation_target_is_restored_by_the_reload(start, rooms_file
     drain(service)
     assert lamp("lamp-b") == (True, 100) and lamp("lamp-a") == (True, 20)
     assert service.records.automation_targets("room_a") == set()
+
+
+def test_a_removed_room_that_is_back_and_playing_before_it_is_settled_stays_dimmed(start, rooms_file):
+    service = start(one_room("den"))
+    send(service, "media.play")
+    service.playback.active_clients.clear()  # as after a restart: dimmed, but no player known
+    release = threading.Event()
+    service.queue.submit(lambda: release.wait(timeout=10))
+    try:
+        for text in ("rooms: {}", one_room("den")):
+            rooms_file.write_text(text, encoding="utf-8")
+            service.registry.reload()
+            service.playback.init_room_gauges()
+        service.playback.handle_event(payload("media.play", "Player A"))
+    finally:
+        release.set()
+    drain(service)
+    drain(service)
+    assert lamp("lamp-a") == (True, 20)
+    send(service, "media.stop")
+    assert lamp("lamp-a") == (True, 100)
 
 
 def test_reload_survives_unreadable_restore_records(start, rooms_file, monkeypatch, caplog):

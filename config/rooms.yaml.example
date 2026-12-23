@@ -24,6 +24,10 @@
 # the fallback when that brightness could not be read. A light that was off is
 # left off, and one changed by hand while dimmed is left alone.
 #
+# Optional per room: `dim_color_temp_kelvin` (integer 1000-6500, e.g. 2200): also
+# warm the lights that show a colour temperature, and put it back afterwards.
+# Only `hass` lights report one; every other light is dimmed by brightness alone.
+#
 # Optional per room: `dim_media_types`, a nonempty list of Plex `Metadata.type`
 # values (e.g. [movie, episode]; trimmed, case-insensitive) that dim the room.
 # A play/resume of any other type, or with no type, leaves the lights alone;
@@ -47,6 +51,7 @@ rooms:
     name: "Living Room"
     dim_brightness_percent: 20
     restore_brightness_percent: 100
+    # dim_color_temp_kelvin: 2200       # optional; warm the lights as well
     dim_media_types: [movie, episode]   # optional; music or photos on this player won't dim
     plex_clients:
       - title: "TODO: e.g. Living Room Apple TV"

@@ -117,6 +117,10 @@ leaving an off light off, so a dim of a hass light whose state could not be
 read sends nothing (`skipped`/`brightness_only_unsupported`). Rotate the token
 by editing `.env` and restarting (step 5).
 
+To rehearse an evening first, set `LIGHT_DRY_RUN=true` in `.env`: the service
+reads the lights and logs what it would set them to, and changes none. See "Dry
+run" in [README.md](README.md).
+
 ## 4. Map rooms and Plex clients
 
 This part is unchanged from the original Phase 3 workflow - see the

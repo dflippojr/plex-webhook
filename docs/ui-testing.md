@@ -78,7 +78,7 @@ port, with:
   `govee`, one `tuya` and one `hass` light;
 - a `DEVICES_SECRETS_PATH` that does not exist;
 - `GOVEE_API_KEY`, `TUYA_ACCESS_ID`, `TUYA_ACCESS_KEY`, `HASS_URL`, `HASS_TOKEN`,
-  `WEBHOOK_TOKEN` and `ADMIN_API_TOKEN` removed from its environment.
+  `WEBHOOK_TOKEN`, `ADMIN_API_TOKEN` and `LIGHT_DRY_RUN` removed from its environment.
 
 The posted payloads are the synthetic Plex webhook bodies in
 `tests/fixtures/verify/media.<event>.json`. Each is sent as multipart form data
