@@ -994,7 +994,7 @@ class DryRunController:
         if not real.ok:
             return real
         before, shown = self._rehearsal.get(FakeController._key(light), (None, None))
-        if real != before:
+        if before is None or real != replace(before, transport=real.transport):
             before = shown = real
         self._rehearsal[FakeController._key(light)] = before, shown
         return shown

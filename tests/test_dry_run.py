@@ -143,6 +143,16 @@ def test_a_lamp_changed_by_hand_during_the_rehearsal_is_left_alone(dry, caplog):
     assert len(rehearsed(caplog)) == 1
 
 
+def test_a_lamp_that_answers_over_another_path_is_not_taken_for_changed(dry, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    service = dry(light_backend="fake")
+    for event, transport in (("media.play", "lan"), ("media.stop", "cloud")):
+        monkeypatch.setattr(lights.FakeController, "read_state",
+                            lambda *_, transport=transport: lights.StateReading(True, True, 70, transport))
+        send(service, event, "Player B")
+    assert [line.split("brightness=")[1].split()[0] for line in rehearsed(caplog)] == ["70->20", "20->70"]
+
+
 def test_an_unreadable_lamp_is_rehearsed_as_brightness_only(dry, caplog, monkeypatch):
     caplog.set_level(logging.INFO)
     service = dry(light_backend="fake")
