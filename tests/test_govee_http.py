@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import requests
 
 from app import lights
-from conftest import drain, payload, post
+from conftest import drain, looked_again, payload, post
 
 # Capture the real backend before the client fixture installs its light recorders.
 _prepare, _read_state, _apply_action = lights.prepare, lights.read_state, lights.apply_action
@@ -105,6 +105,7 @@ rooms:
                             for name, value in (("turn", "on"), ("brightness", 70))]
         assert commands == dim_commands + restore_commands
         assert all(value == {"powerState": "on", "brightness": 70} for value in state.values())
+        looked_again()
         assert restore_records.rooms_with_restore_records() == set()
         assert datagrams == [(
             {"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}},

@@ -11,7 +11,7 @@ import yaml
 from app.settings import Settings
 from app.action_queue import ActionQueue
 from app import audit, db, dispatcher, lights
-from conftest import active_service, drain, payload
+from conftest import active_service, drain, looked_again, payload
 from test_brightness import FakeController, on
 
 ROOMS = ("a", "b", "c")
@@ -221,6 +221,7 @@ def test_coalesced_restore_after_an_applied_dim_restores(world, trail, playback,
         finally:
             drain()
     assert world.commands == [("dim", "a", 20), ("restore", "a", 80)]
+    looked_again()
     assert restore_records.rooms_with_restore_records() == set()
 
 

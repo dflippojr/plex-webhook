@@ -5,7 +5,7 @@ import pytest
 from prometheus_client.parser import text_string_to_metric_families
 
 from app import lights
-from conftest import drain, payload, post, rows
+from conftest import drain, looked_again, payload, post, rows
 
 # Capture these before conftest.client installs its light recorder.
 REAL_PREPARE = lights.prepare
@@ -109,6 +109,8 @@ class PlaybackJourney:
                 sample(self.before, "plex_dispatcher_actions_total", room=room, action=action) + delta
             )
         assert self.physical.state[light_id] == brightness
+        if not active:
+            looked_again()
         record = self.client.service.records.get_restore_record(room, light_id)
         if active:
             assert record == {"was_off": False, "restore_percent": self.initial[light_id], "dim_percent": 20}

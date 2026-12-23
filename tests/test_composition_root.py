@@ -72,13 +72,13 @@ def test_two_apps_on_one_database_keep_separate_state(settings, light_calls):
 
 
 def test_unreadable_restore_records_leave_no_pending_rooms_and_startup_continues(playback, monkeypatch, caplog):
-    def unavailable():
+    def unavailable(**_):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(playback.records, "rooms_with_restore_records", unavailable)
+    monkeypatch.setattr(playback.records, "recorded_lights", unavailable)
     playback.load_pending_rooms()
     assert playback.pending_rooms == set()
-    assert "reason=restore_records_unavailable operation=load_pending" in caplog.text
+    assert "reason=restore_records_unavailable operation=load_records" in caplog.text
 
 
 def test_stopping_a_service_twice_is_harmless(make_service):

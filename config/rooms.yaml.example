@@ -41,6 +41,8 @@
 # URL and token come from HASS_URL/HASS_TOKEN in `.env`. Home Assistant has no
 # brightness-only call, so a dim never switches on a hass light whose state
 # could not be read.
+# List single lamps, never a group: a group reads as on when one member is on,
+# and a command switches on every member. Groups are refused (group_unsupported).
 #
 # Optional `model` field (Govee only): the device SKU (e.g. "H6159"),
 # found in the Govee Home app under the device's settings. Only needed
@@ -81,7 +83,8 @@ rooms:
 # Optional: minutes after a play/resume with no pause/stop before the room is
 # restored anyway, when the payload has no media duration (integer 1-10080,
 # default 360 = 6 hours). With a duration, the expiry is five minutes past the
-# remaining runtime.
+# remaining runtime. After a restart it counts from the last dim, and is at
+# least 4 hours.
 # playback_idle_minutes: 360
 
 # Optional: accept events only from these Plex servers (`Server.uuid`, the

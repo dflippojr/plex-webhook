@@ -28,12 +28,13 @@ LIGHT_FAILURE_REASONS = {
     "unsupported_brand", "missing_credentials", "missing_model", "no_address", "library_unavailable",
     "send_error", "request_failed", "tuya_rejected", "unexpected_error",
     "hub_rejected", "invalid_entity_id", "brightness_only_unsupported",
-    "light_off", "manual_change", "no_record", "dry_run",
+    "light_off", "manual_change", "no_record", "dry_run", "already_back", "restore_pending", "group_unsupported",
 }
 # Per-light brightness decisions: outcome is the decision, reason the evidence behind it.
 LIGHT_DECISIONS = {
     # brightness_changed: by hand, so it stays and only the colour temperature the dim set goes back.
-    "restored": {"within_tolerance", "brightness_changed"},
+    # reported_late: so soon after the dim that the light may still report what it was before it.
+    "restored": {"within_tolerance", "brightness_changed", "reported_late", "already_back"},
     "skipped_manual_change": {"brightness_changed", "turned_off"},
     "skipped_was_off": {"was_off"},
     # state_unknown: the dim could not read the light either, so the restore never switches it on.

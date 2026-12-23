@@ -159,6 +159,7 @@ class StateReading:
     # or has no colour temperature; only the hub and the fake backend report one.
     kelvin: int | None = None
     min_kelvin: int | None = None
+    reason: str = ""  # why a light that answered is refused, as an audit reason code
 
     @staticmethod
     def failed():
@@ -274,6 +275,8 @@ def _read_steps(brand: str, steps, light: dict, timeout: float) -> StateReading:
             continue
         if reading.ok:
             return replace(reading, transport=transport)
+        if reading.reason:
+            return reading
     return StateReading.failed()
 
 
@@ -772,6 +775,10 @@ class TuyaController:
 # --- Home Assistant -------------------------------------------------------------
 
 
+# How a Home Assistant state says it is a group: a list of member entities, or one of these.
+HASS_GROUP_FLAGS = ("is_hue_group", "is_deconz_group")
+
+
 class HassController:
     """Lights behind a Home Assistant hub, through its REST API (option b of #181).
 
@@ -828,20 +835,29 @@ class HassController:
                                 timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             return StateReading.failed()
-        return self._reading(response.json())
+        return self._reading(response.json(), entity_id)
 
     @staticmethod
-    def _reading(body) -> StateReading:
-        """Map a state object: ``off``, or ``on`` with a 0-255 ``brightness``; anything else is unreadable."""
+    def _reading(body, entity_id=None) -> StateReading:
+        """Map a state object: ``off``, or ``on`` with a 0-255 ``brightness``; anything else is unreadable.
+
+        A group is refused: it reads as on when one member is, and a command switches on every member.
+        """
         if not isinstance(body, dict):
             return StateReading.failed()
+        attributes = body.get("attributes")
+        attributes = attributes if isinstance(attributes, dict) else {}
+        if isinstance(attributes.get("entity_id"), list) or any(attributes.get(flag) is True
+                                                                for flag in HASS_GROUP_FLAGS):
+            logger.warning("reason=group_unsupported brand=hass id=%s (a group would switch on lamps that are off; "
+                           "list its single lamps in rooms.yaml)", entity_id)
+            return StateReading(False, reason="group_unsupported")
         state = body.get("state")
         if state == "off":
             return StateReading(True, False, None)
         if state != "on":
             return StateReading.failed()  # unavailable, unknown, or not a light state
-        attributes = body.get("attributes")
-        level = attributes.get("brightness") if isinstance(attributes, dict) else None
+        level = attributes.get("brightness")
         if type(level) is not int or not 0 <= level <= HASS_BRIGHTNESS_MAX:
             return StateReading.failed()
         kelvin, warmest = (attributes.get(key) for key in ("color_temp_kelvin", "min_color_temp_kelvin"))

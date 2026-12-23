@@ -117,11 +117,12 @@ sharing the **receipt's `correlation_id`** and one `detail.action_id`:
    queued, with a snapshot of the resolved lights and brightness levels. A config reload
    afterwards does not change a queued action.
 2. `light.decision` per light that has a brightness decision (target = configured light
-   ID), before its result: outcome `restored` (`within_tolerance`, or
-   `brightness_changed` when only the colour temperature goes back), `skipped_manual_change` (`brightness_changed`
-   or `turned_off`), `skipped_was_off` or `restore_without_read` (`read_failed`, or
-   `state_unknown` when the dim did not know the light to be on either, so it gets the
-   brightness command alone) on restore, and `dim_recorded`, `dim_skipped_off` (`was_off`,
+   ID), before its result: outcome `restored` (`within_tolerance`;
+   `brightness_changed` when only the colour temperature goes back; `reported_late` when the
+   light may still report its state from before the last command; `already_back`),
+   `skipped_manual_change` (`brightness_changed` or `turned_off`), `skipped_was_off` or
+   `restore_without_read` (the light gets the brightness command alone: `read_failed`, or
+   `state_unknown` when the dim did not know the light to be on either) on restore, and `dim_recorded`, `dim_skipped_off` (`was_off`,
    or `turned_off` when a re-dim finds a dimmed light switched off by hand) or
    `dim_kept_original` (`record_exists`, or `read_failed` when the re-dim could not read
    the light) on dim. `detail` carries
@@ -134,6 +135,14 @@ sharing the **receipt's `correlation_id`** and one `detail.action_id`:
    is **incomplete** (for example after abrupt termination, or an action still running when
    a graceful stop's wait ran out); commands are never replayed on restart and success is
    never synthesized.
+
+A decision or a result does not say that a restore is done. A light's restore record ends
+only when a reading shows the light back or changed by a person (README, "When a restore is
+done"). Each further try that sends a command writes the same four kinds of record under its
+own correlation and action ID, for the lights it commands only; on behalf of
+`playback-expiry` when the background check ran it, or of the pause/stop that did. A look
+that sends nothing writes no audit record. Giving up on an old record (README, "Old
+records") is the log line `reason=restore_gave_up`, not an audit record.
 
 An action dropped before it started has only the queued record and a `skipped` summary
 with no decisions or results: `superseded` when a newer action for the same room replaced
@@ -153,7 +162,8 @@ summarized as `skipped/owned_by_newer_source`. Queued automation
 batches write nothing until they run, so a dropped batch leaves no record.
 
 `detail.on_behalf_of` is the initiating actor: the unverified `plex-server`, or
-`playback-expiry` for a restore the service ran because a play went stale or because a
+`playback-expiry` for a restore the service ran because a play went stale, because no
+pause/stop came after a restart, because an earlier try had not arrived, or because a
 dimmed room was no longer configured at startup, or `owner-admin` when a reload removed a
 dimmed room (those rows carry no `event_id`). The row's own
 actor is `system`. `export` adds a `detail` object to these rows only.
@@ -166,7 +176,7 @@ Outcomes are transport evidence, **never observed bulb state**:
 | `request_accepted_by_transport` | cloud HTTP completed, the local/cloud Tuya reply held no error, or the Home Assistant hub answered 2xx to `light/turn_on` (`hub_accepted`) |
 | `unconfirmed` | a call returned but nothing establishes acceptance (no fallback is attempted) |
 | `failed` | every attempt errored or was explicitly rejected (`tuya_rejected`, or `hub_rejected` for a non-2xx hub reply) |
-| `skipped` | nothing was sent: `light_off`, `manual_change` or `no_record` (decided not to touch the light), `dry_run` (`LIGHT_DRY_RUN` held the command back), or nothing could be tried (`unsupported_brand`, `missing_credentials`, `missing_model`, `no_address`, `library_unavailable`, `invalid_entity_id` for a hass id outside `light.[a-z0-9_]+`, `brightness_only_unsupported` for a dim or restore of a hass light not known to be on, which Home Assistant cannot do without switching it on) |
+| `skipped` | nothing was sent: `light_off`, `manual_change`, `no_record`, `already_back` or `restore_pending` (not touched now; `restore_pending`: looked at again later), `group_unsupported` (a Home Assistant group, never controlled), `dry_run` (`LIGHT_DRY_RUN` held the command back), or nothing could be tried (`unsupported_brand`, `missing_credentials`, `missing_model`, `no_address`, `library_unavailable`, `invalid_entity_id` for a hass id outside `light.[a-z0-9_]+`, `brightness_only_unsupported` for a dim or restore of a hass light not known to be on, which Home Assistant cannot do without switching it on) |
 
 `detail` also holds the selected `transport` (`lan`, `local`, `cloud`, `hub`, `none`), the
 `credential_source` kind (`environment`, `device_config`, `none`, never a value),

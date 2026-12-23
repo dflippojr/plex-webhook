@@ -94,7 +94,9 @@ A light that Home Assistant already controls can be dimmed through the hub
 instead of the Govee/Tuya transports. In `config/rooms.yaml`, give it
 `brand: hass` and its Home Assistant entity id as `id` (for example
 `light.todo_lamp`: `light.` then lowercase letters, digits and `_` only;
-anything else is skipped as `invalid_entity_id`).
+anything else is skipped as `invalid_entity_id`). List single lamps, not groups: a
+group is refused as `group_unsupported`, because a command to it would switch on
+every member, also those that were off.
 
 1. In Home Assistant, open your user profile, go to the **Security** tab and
    under **Long-lived access tokens** choose **Create token**. Copy it once;

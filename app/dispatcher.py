@@ -11,11 +11,12 @@ import threading
 import time
 from collections import Counter as OutcomeCounter
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
-from app import audit, lights
+from app import audit, lights, restore_life
 from app.deadline import DeadlineExceeded
+from app.restore_life import BACK, CHANGED, DIMMED, LATE, OFF, UNREAD, UNSURE, Life
 from app.rooms import DEFAULT_DIM_PERCENT, DEFAULT_RESTORE_PERCENT
 
 logger = logging.getLogger("plex-webhook")
@@ -26,10 +27,8 @@ DEACTIVATE_EVENTS = {"media.pause", "media.stop"}
 METRIC_BRANDS = {"govee", "tuya", "hass"}
 LIGHT_OUTCOMES = set(audit.OPERATIONS["light.result"][3])
 
-# A light further than this many percentage points from the dim level was changed by hand.
-MANUAL_CHANGE_TOLERANCE_PERCENT = 5
-# The same for colour temperature; bulbs round it to their own steps.
-MANUAL_CHANGE_TOLERANCE_KELVIN = 150
+# Skipped results after which there is nothing to deliver again.
+NOTHING_TO_DELIVER = {"dry_run", "brightness_only_unsupported"}
 
 # A play that reports its media duration expires this long after the remaining runtime.
 DURATION_GRACE_SECONDS = 5 * 60
@@ -49,6 +48,29 @@ class AuditContext:
     correlation: str
     event_id: int | None = None
     actor: str = "plex_server"
+
+
+@dataclass
+class _Look:
+    """One light in a restore: what was read, what it means and what is done about it."""
+
+    light: dict
+    light_id: str
+    record: dict | None = None
+    life: Life = Life()
+    dim: int | None = None  # the dim level, also when only the colour goes back
+    reading: lights.StateReading = lights.StateReading.failed()
+    standing: str | None = None  # app.restore_life; None for a light that was off before the dim
+    colour: bool = False  # the colour temperature goes back too
+    decision: str = ""
+    reason: str = ""
+    send: bool = False
+    skipped: str | None = None  # the result's reason when nothing is sent
+    ends: bool = False
+    failed: bool = False  # its command is known not to have arrived
+    pause: float = 0.0  # it is still dimmed, but its next command is this many seconds away
+    store: bool = False
+    untouched: Life = Life()  # the record's life if the light turns out not to be commanded
 
 
 class CheckDropped(Exception):
@@ -133,10 +155,10 @@ class PlaybackState:
     ``registry`` is the rooms configuration, ``metrics`` the service's collectors,
     ``queue`` the one ActionQueue every light action and check runs on, and
     ``records`` the restore records in the database. ``clock`` is monotonic time for
-    play expiry; tests pass a fake.
+    play expiry and ``wall`` the time stored with a record; tests pass fakes.
     """
 
-    def __init__(self, registry, metrics, queue, records, clock=time.monotonic):
+    def __init__(self, registry, metrics, queue, records, clock=time.monotonic, wall=time.time):
         self.registry = registry
         self.metrics = metrics
         # One worker applies every light action in the order it was queued, so a restore
@@ -146,6 +168,7 @@ class PlaybackState:
         self.queue = queue
         self.records = records
         self.clock = clock
+        self.wall = wall
         # room_key -> {client identifier: clock time after which its play is presumed over}
         self.active_clients: dict[str, dict[str, float]] = {}
         # room_key -> the unlisted uuid of the latest title-matched play, which may also end the room's
@@ -157,17 +180,67 @@ class PlaybackState:
         # room_key -> its configured player, as of the last valid rooms file (stored, so a restart knows
         # it too): a renamed room is recognized by its player.
         self._players: dict[str, dict] = {}
+        # Rooms to restore without a stop: room_key -> (clock time, whether its restore automations run too).
+        # For rooms dimmed before a restart, and for a restore that a database error or a full queue lost.
+        self._expiries: dict[str, tuple[float, bool]] = {}
+        # What is being tried again after such an error -> (clock time of its first failure, last wait).
+        self._failures: dict[tuple, tuple[float, float]] = {}
+        # What a restart left in the database and could not be read yet: "records", "players".
+        self._unloaded: set[str] = set()
+        # light id -> (clock time to look again whether its restore arrived, the wait until then if it failed).
+        self._retries: dict[str, tuple[float, float]] = {}
         # Webhook handling and the expiry sweep both change player state.
         self._lock = threading.RLock()
 
     def load_pending_rooms(self):
-        """Rooms whose restore records or automation ownership survived a restart."""
-        try:
-            self.pending_rooms.update(self.records.rooms_with_restore_records())
-            self.pending_rooms.update(self.records.automation_sources())
-            self._players = self.records.players()
-        except Exception:
-            logger.warning("reason=restore_records_unavailable operation=load_pending")
+        """What survived a restart: pending restores with their automation ownership, and each room's player.
+
+        What cannot be read now is read by a later sweep. The players only serve to recognize a renamed
+        room, so they never hold back the restores.
+        """
+        self._unloaded = {"records", "players"}
+        self._load()
+
+    def _load(self):
+        """Read what is still unread; True when that was all of it."""
+        for part, read in (("records", self._load_records), ("players", self._load_players)):
+            if part in self._unloaded:
+                try:
+                    read()
+                    self._unloaded.discard(part)
+                except Exception:
+                    logger.warning("reason=restore_records_unavailable operation=load_%s", part)
+        return not self._unloaded
+
+    def _load_players(self):
+        self._players = self.records.players()
+
+    def _load_records(self):
+        """Give each room that was dimmed an expiry, as its play had, counted from the dim: a restart does not
+        start it again. A room that an automation dimmed is restored with the room that triggered it."""
+        dimmed = self.records.recorded_lights(restoring=False).keys()
+        restoring = self.records.recorded_lights(restoring=True)
+        owners, dim_times = self.records.automation_owners(), self.records.dim_times()
+        sources = set(owners.values())
+        with self._lock:
+            now, wall = self.clock(), self.wall()
+            idle = max(self.registry.playback_idle_seconds(), restore_life.RESTART_IDLE_SECONDS)
+            self.pending_rooms.update(dimmed | sources)
+            for room_key in dimmed - owners.keys() | sources:
+                if self.active_clients.get(room_key):  # it began to play before this could be read
+                    continue
+                dimmed_by_it = [room_key, *(target for target, source in owners.items() if source == room_key)]
+                last_dim = max((dim_times[room] for room in dimmed_by_it if room in dim_times), default=wall)
+                # Automations run only for a room known to have been playing: one that is only a source may
+                # have triggered on a restore, long ago.
+                self._expiries.setdefault(room_key, (now + min(max(last_dim + idle - wall, 0), idle), room_key in dimmed))
+            for light in (light for found in restoring.values() for light in found):
+                self._retries.setdefault(light["id"], (now, 0))
+
+    def _load_again(self, context_factory):
+        if self._load() and self.registry.load_outcome == "activated":
+            with self._lock:
+                self._settle_missing_rooms(context_factory)
 
     def init_room_gauges(self, context_factory: Callable | None = None):
         """Follow a (re)loaded rooms file: settle the rooms it no longer has, and export every configured room.
@@ -178,7 +251,8 @@ class PlaybackState:
         """
         gauge = self.metrics.room_active_sessions
         with self._lock:
-            if self.registry.load_outcome == "activated":  # else nothing says which rooms still exist
+            # Else nothing says which rooms still exist, or which ones there were: _load_again does it then.
+            if self.registry.load_outcome == "activated" and not self._unloaded:
                 self._settle_missing_rooms(context_factory)
             rooms = self.registry.rooms
             exported = {sample.labels["room"] for metric in gauge.collect() for sample in metric.samples}
@@ -205,6 +279,7 @@ class PlaybackState:
                 self.records.set_players(self._players)
             except Exception:
                 logger.warning("reason=restore_records_unavailable operation=store_players")
+        self._end_moved_plays(players, context_factory)
         missing = (players.keys() | recorded.keys() | self.active_clients.keys() | self.pending_rooms) - rooms.keys()
         context = context_factory() if missing and context_factory else None
         for room_key in sorted(missing):
@@ -215,28 +290,83 @@ class PlaybackState:
                 continue
             was_pending = room_key in self.pending_rooms
             self.active_clients.pop(room_key, None)
-            self.pending_rooms.discard(room_key)
-            unlisted_uuid = self.activating_uuids.pop(room_key, None)
+            expiries = [due for due in (self._expiries.get(room_key), self._expiries.get(heir)) if due]
+            unlisted_uuid = self._end_play(room_key)
             if heir is None:
-                work = (self._restore_missing, room_key, context)
+                work = (self._restore_unplayed, room_key, context, True)
             else:
-                work = (self.records.move_room, room_key, heir)
+                work = (self._move_room, room_key, heir)
                 if active:
                     self.active_clients.setdefault(heir, {}).update(active)
                     if unlisted_uuid:
                         self.activating_uuids[heir] = unlisted_uuid
                 if active or was_pending:
                     self.pending_rooms.add(heir)
+                    if not self.active_clients.get(heir):
+                        self._expiries[heir] = min(expiries, default=(self.clock() + registry.playback_idle_seconds(), True))
             # On the worker, so it follows every dim that was queued under the old key. No queue key:
             # a second reload must not replace the first one's move.
-            self.queue.submit(*work, on_drop=lambda reason, deadline=None, room=room_key: self._dropped(room, reason))
+            self.queue.submit(*work, on_drop=lambda reason, deadline=None, room=room_key: self._restore_dropped(room, reason))
 
-    def _restore_missing(self, room_key, context):
-        """Restore a removed room, and the rooms its automations dimmed, if anything is still recorded."""
-        if room_key in self.records.recorded_lights() or self.records.automation_targets(room_key):
+    def _end_moved_plays(self, players, context_factory):
+        """A room that stays, but whose player now belongs to another room, will see no stop: restore it now."""
+        for room_key, player in players.items():
+            match = self.registry.match_player({"Player": player}) if room_key in self.registry.rooms else None
+            if match is None or match.room == room_key:
+                continue
+            if self.active_clients.get(room_key) or room_key in self.pending_rooms:
+                self.active_clients.pop(room_key, None)
+                self._end_play(room_key)
+                self.queue.submit(self._restore_unplayed, room_key, context_factory() if context_factory else None, True,
+                                  on_drop=lambda reason, deadline=None, room=room_key: self._restore_dropped(room, reason))
+
+    def _end_play(self, room_key):
+        """The room has no play and nothing pending now; returns the unlisted uuid that played, if any."""
+        self.pending_rooms.discard(room_key)
+        self._expiries.pop(room_key, None)
+        return self.activating_uuids.pop(room_key, None)
+
+    def _move_room(self, room_key, heir):
+        try:
+            self.records.move_room(room_key, heir)
+        except Exception:
+            logger.error("reason=dispatcher_action_failed operation=move_room")
+            self._try_again(room_key)
+
+    def _restore_unplayed(self, room_key, context, entries):
+        """Restore a room that no stop will come for, and the rooms its automations dimmed, if anything is
+        recorded. ``entries``: run its restore automations as well."""
+        try:
+            if room_key not in self.records.recorded_lights() and not self.records.automation_targets(room_key):
+                return
+            owner = self.records.automation_owner(room_key)
             with self._lock:
-                if not self.active_clients.get(room_key):  # else a later reload brought it back and it plays
-                    self.dispatch_lifecycle(room_key, "restore", context)
+                if not self.active_clients.get(room_key):  # else it plays again, and that play ends in a restore
+                    # A room that a playing room's automation dimmed is restored with that one, if it still can be.
+                    self.dispatch_lifecycle(room_key, "restore", context, entries, own=(
+                        room_key not in self.registry.rooms or not self.active_clients.get(owner)))
+        except Exception:
+            logger.error("reason=dispatcher_action_failed operation=restore")
+            self._try_again(room_key)
+
+    def _restore_dropped(self, room_key, reason):
+        self._dropped(room_key, reason)
+        if reason == "queue_overflow":
+            self._try_again(room_key)
+
+    def _try_again(self, room_key, what="room"):
+        """A restore was lost before it could read its records, so the sweep runs it again, for a day."""
+        with self._lock:
+            now = self.clock()
+            first, wait = self._failures.get((what, room_key), (now, 0))
+            self.pending_rooms.add(room_key)  # a stop or pause runs it too
+            if now - first > restore_life.RESTORE_LIMIT_SECONDS:
+                logger.warning("room=%s reason=restore_gave_up", room_key)
+                self._failures.pop((what, room_key))
+            else:
+                wait = restore_life.next_wait(wait)
+                self._failures[what, room_key] = first, wait
+                self._expiries[room_key] = now + wait, False
 
     def _set_room_gauge(self, room_key, active):
         """Only configured rooms get a series; a room a reload removed keeps its players but not its gauge."""
@@ -257,6 +387,9 @@ class PlaybackState:
     def expire_idle_clients(self, context_factory: Callable | None = None):
         """Drop players whose play went stale; a room whose last player expires gets the normal restore.
 
+        The same sweep restores rooms nobody has played in since a restart, and looks again at every
+        light whose restore has not been seen to arrive.
+
         ``context_factory`` returns a fresh AuditContext (or None) for each restored room.
         """
         now = self.clock()
@@ -271,9 +404,51 @@ class PlaybackState:
                 self._set_room_gauge(room_key, active)
                 logger.info("room=%s reason=playback_expired players=%d", room_key, len(stale))
                 if not active:
-                    self.activating_uuids.pop(room_key, None)
-                    self.pending_rooms.discard(room_key)
+                    self._end_play(room_key)
                     self.dispatch_lifecycle(room_key, "restore", context_factory() if context_factory else None)
+            for room_key, (due, entries) in list(self._expiries.items()):
+                if due <= now:
+                    self._end_play(room_key)
+                    self.queue.submit(self._restore_unplayed, room_key, context_factory() if context_factory else None,
+                                      entries, on_drop=lambda reason, deadline=None, room=room_key:
+                                      self._restore_dropped(room, reason))
+            if self._unloaded:
+                self.queue.submit(self._load_again, context_factory, key=("load",), evict=False)
+            if any(due <= now for due, _ in self._retries.values()):
+                self._submit_retry(context_factory() if context_factory else None)
+
+    def _submit_retry(self, context, room_key=None):
+        # Optional work: never pushes out a queued action, and a dropped one is due again at the next sweep.
+        self.queue.submit(self._retry, context, room_key, key=("retry", room_key), evict=False)
+
+    def _retry(self, context, room_key):
+        """Look again at the lights whose restore is not known to have arrived: those that are due, or all
+        of ``room_key`` after a stop or pause there. A room that is playing waits for its own restore."""
+        try:
+            waiting = self.records.recorded_lights(restoring=True)
+            with self._lock:
+                now = self.clock()
+                ids = {light["id"] for room_lights in waiting.values() for light in room_lights}
+                self._retries = {light_id: self._retries.get(light_id, (now, 0)) for light_id in ids}
+                for light in waiting.get(room_key, ()):  # a stop or pause does not wait
+                    self._retries[light["id"]] = now, 0
+                due = {light_id for light_id, (when, _) in self._retries.items() if when <= now}
+            owners, playing = self.records.automation_owners(), self._lights_playing()
+            for room, room_lights in waiting.items():
+                room_lights = [light for light in room_lights if light["id"] in due - playing]
+                if not room_lights or self.active_clients.get(room) or self.active_clients.get(owners.get(room)):
+                    continue
+                action_id = audit.correlation_id()
+                results = self._restore(room, room_lights, self.registry.settings_for(room), context, action_id, retry=True)
+                if results:
+                    self._report(context, room, "restore", action_id, results)
+        except Exception:
+            logger.error("reason=dispatcher_action_failed operation=retry")
+
+    def _lights_playing(self):
+        """The lights configured in a room that is playing now."""
+        return {light["id"] for room in self.registry.rooms if self.active_clients.get(room)
+                for light in self.registry.lights_for(room)}
 
     def handle_event(self, payload: dict, audit_context: AuditContext | None = None):
         if not payload:
@@ -321,17 +496,23 @@ class PlaybackState:
 
             if not was_active and is_active:
                 self.pending_rooms.add(room_key)
+                self._expiries.pop(room_key, None)
                 self.dispatch_lifecycle(room_key, "dim", audit_context)
             elif (was_active and not is_active) or (not was_active and event in DEACTIVATE_EVENTS
-                                                     and room_key in self.pending_rooms):
-                # The second case: a restart lost the player state but the dim's records survived.
-                self.pending_rooms.discard(room_key)
+                                                     and (room_key in self.pending_rooms or self._unloaded)):
+                # The second case: a restart lost the player state but the dim's records survived, or may have.
+                self._end_play(room_key)
                 self.dispatch_lifecycle(room_key, "restore", audit_context)
+            elif not was_active and event in DEACTIVATE_EVENTS and self._retries:
+                self._submit_retry(audit_context, room_key)
 
-    def dispatch_lifecycle(self, room_key, action, context):
-        self.dispatch(room_key, action, context)
+    def dispatch_lifecycle(self, room_key, action, context, with_entries=True, own=True):
+        """Queue the room's action and its automations. ``with_entries=False`` only restores what the room's
+        automations dimmed; ``own=False`` leaves the room's own lights alone."""
+        if own:
+            self.dispatch(room_key, action, context)
         registry = self.registry
-        entries = copy.deepcopy(registry.automations_for(room_key, action))
+        entries = copy.deepcopy(registry.automations_for(room_key, action)) if with_entries else []
         # Cleanup includes persisted targets, even if a reload removed their automation.
         snapshots = {room: (self._lights_snapshot(room), dict(registry.settings_for(room)))
                      for room in registry.rooms}
@@ -339,7 +520,7 @@ class PlaybackState:
         # Nothing is audited for automations until they run, so a dropped batch leaves no queued record.
         self.queue.submit(self._run_automations, room_key, action, entries, snapshots, blocked, context,
                           key=("automations", room_key),
-                          on_drop=lambda reason, deadline=None: self._dropped(room_key, reason))
+                          on_drop=lambda reason, deadline=None: self._action_dropped(room_key, action, reason))
 
     def _run_automations(self, source, event, entries, snapshots, blocked, context):
         """Run on the same worker as playback actions; automation actions never emit triggers."""
@@ -351,8 +532,11 @@ class PlaybackState:
                 # A restore trigger's explicit restore yields to a newer source's automation on the target.
                 self._automation_action(source, entry["target_room"], entry["action"], snapshots, blocked, context,
                                         yield_to_owner=event == "restore" and entry["action"] == "restore")
+            self._failures.pop(("automations", source), None)
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=automation")
+            if event == "restore":
+                self._try_again(source, "automations")
 
     def _automation_action(self, source, target, action, snapshots, blocked, context, yield_to_owner=False):
         if target not in snapshots:
@@ -424,7 +608,7 @@ class PlaybackState:
 
         def on_drop(reason, deadline=None):
             # The terminal record for a queued action that never ran; no light was touched.
-            self._dropped(room_key, reason)
+            self._action_dropped(room_key, action, reason)
             _summary(audit_context, "skipped", reason, room_key, action, action_id, deadline)
 
         try:
@@ -441,6 +625,9 @@ class PlaybackState:
 
     def _lights_snapshot(self, room_key):
         return copy.deepcopy(self.registry.lights_for(room_key))
+
+    def _action_dropped(self, room_key, action, reason):
+        (self._restore_dropped if action == "restore" else self._dropped)(room_key, reason)
 
     def _dropped(self, room_key, reason):
         self.metrics.dispatch_dropped.labels(room=room_key, reason=reason).inc()
@@ -498,131 +685,250 @@ class PlaybackState:
         Every light is read first, also on a re-dim: one that is off stays off. A light whose state
         could not be read may be off, so it gets the brightness command alone.
         """
-        records = self.records
+        records, now = self.records, self.wall()
         dim, results, targets, unread, kelvins, earlier = settings["dim"], [], [], [], {}, {}
         lights.prepare(room_lights)  # one Govee discovery scan serves the reads and the commands
         for light in room_lights:
             light_id = _text(light.get("id"))
-            existing = records.get_restore_record(room_key, light_id)
+            existing, life = records.get_restore_record(room_key, light_id), records.life(light_id)
+            if life.off_since is not None and restore_life.time_is_up(life, now):
+                existing, life = None, Life()  # it ended (app.restore_life), so the light is what it is now
             if existing and existing["was_off"]:
                 self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
                 continue
             reading = lights.read_state(light)
+            if reading.reason:  # a group: refused, never commanded
+                results.append(lights.skipped_result(light, reading.reason))
+                continue
             if reading.ok and not reading.on:
-                if existing:  # switched off by hand since the last dim: keep what it was, but it may stay off
-                    self._remember(room_key, light, None, existing)
+                # Switched off by hand since the last dim: keep what it was, but it may stay off.
+                if existing and not life.seen_back and not restore_life.time_is_up(life, now):
+                    self._remember(room_key, light, None, existing,
+                                   replace(restore_life.seen(life, OFF, now), restoring_since=None))
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "turned_off", settings,
                                  existing["restore_percent"])
                 else:
-                    records.put_restore_record(room_key, light_id, True, None, dim, light=light)
+                    records.put_restore_record(room_key, light_id, True, None, dim, light=light,
+                                               life=Life(dimmed_at=now, off_since=now))
                     self._decide(context, room_key, light, "dim", action_id, "dim_skipped_off", "was_off", settings)
                 results.append(lights.skipped_result(light, "light_off"))
                 continue
+            standing = restore_life.standing(existing, life, reading, now) if existing else None
+            # A person's change ends the record, so what the light shows now is what it goes back to.
+            # A colour the dim set is no person's: it still goes back to the earlier original.
+            kept = existing if standing != CHANGED else None
+            before = existing if kept or existing and restore_life.colour_is_ours(existing, life, reading) else {}
+            # A light that was back, or changed, is dimmed anew; else the record is as old as its first dim.
+            back = standing == BACK and not life.unsettled(now)
+            dimmed_at = life.dimmed_at if kept and not back else now
             # None: not known to be on. A failed read does not undo that an earlier dim saw it on.
             was_off = False if reading.ok else existing and existing["was_off"]
-            warm = self._warm_target(reading, settings)
-            if existing:  # a re-dim before the pending restore ran keeps the original values
-                decision, reason, restore = "dim_kept_original", "record_exists", existing["restore_percent"]
+            seen = reading
+            if standing == LATE and before.get("restore_kelvin"):  # the colour it shows may be the dim's still
+                seen = replace(reading, kelvin=before["restore_kelvin"])
+            warm = self._warm_target(seen, settings)
+            if kept:  # a re-dim before the light was back keeps the original values
+                decision, reason, restore = "dim_kept_original", "record_exists", kept["restore_percent"]
                 if not reading.ok:
                     reason = "read_failed"
             else:
                 decision = "dim_recorded"
                 restore, reason = (reading.brightness, "read_ok") if reading.ok else (settings["restore"], "read_failed")
-                if restore == dim:  # a stored value equal to the dim level could never undo the dim
-                    restore, reason = settings["restore"], "at_dim_level"
+                if restore == dim:
+                    reason = "at_dim_level"
             # A newer automation or the room's own playback changes the expected level and colour,
             # while the record keeps what the light was before the first dim that touched each.
             record = {"was_off": was_off, "restore_percent": restore, "dim_percent": dim}
-            colour = {key: (existing or {}).get(key) for key in ("restore_kelvin", "dim_kelvin")}
+            colour = {key: (before or {}).get(key) for key in ("restore_kelvin", "dim_kelvin")}
             if warm is not None:
-                colour = {"restore_kelvin": colour["restore_kelvin"] or reading.kelvin, "dim_kelvin": warm}
+                colour = {"restore_kelvin": colour["restore_kelvin"] or seen.kelvin, "dim_kelvin": warm}
                 kelvins[light_id] = warm
-            earlier[light_id] = light, was_off, existing
-            if existing or restore != dim or warm is not None:
-                self._remember(room_key, light, was_off, {**record, **colour})
+            earlier[light_id] = light, was_off, existing, life
+            if kept or restore != dim or colour["restore_kelvin"] is not None:
+                self._remember(room_key, light, was_off, {**record, **colour},
+                               replace(restore_life.commanded(existing, restore_life.seen(life, standing, now), reading, now),
+                                       dimmed_at=dimmed_at))
+            elif existing:
+                records.delete_restore_record(room_key, light_id)
             self._decide(context, room_key, light, "dim", action_id, decision, reason, settings, restore,
                          reading.brightness, observed_kelvin=reading.kelvin, **colour)
             (targets if reading.ok else unread).append(light)
         applied = lights.apply_action("dim", targets, dim, **_colours(kelvins)) if targets else []
         unread_applied = lights.apply_action("dim", unread, dim, turn_on=False) if unread else []
+        if earlier:
+            records.set_commanded(earlier, self.wall())
         if not isinstance(applied, list) or not isinstance(unread_applied, list):
             return None
         for result in applied + unread_applied:
             # Not commanded because its state is unknown (hass): the light is as it was, untouched or as set before.
             if result.reason == "brightness_only_unsupported" and result.target_id in earlier:
-                light, was_off, existing = earlier[result.target_id]
+                light, was_off, existing, life = earlier[result.target_id]
                 if existing:
-                    self._remember(room_key, light, was_off, existing)
+                    self._remember(room_key, light, was_off, existing, life)
                 else:
                     records.delete_restore_record(room_key, result.target_id)
         return results + applied + unread_applied
 
-    def _remember(self, room_key, light, was_off, record):
+    def _remember(self, room_key, light, was_off, record, life):
         self.records.put_restore_record(
             room_key, _text(light.get("id")), was_off, record["restore_percent"], record["dim_percent"], light=light,
-            restore_kelvin=record.get("restore_kelvin"), dim_kelvin=record.get("dim_kelvin"))
+            restore_kelvin=record.get("restore_kelvin"), dim_kelvin=record.get("dim_kelvin"), life=life)
 
-    def _restore(self, room_key, room_lights, settings, context, action_id):
+    def _restore(self, room_key, room_lights, settings, context, action_id, retry=False):
         """Put each recorded light back unless it was off, or changed by hand while dimmed.
 
-        Lights recorded under the room that a reload has since taken out of it are restored too, except
-        one whose new room is playing: that room's restore finds its record.
+        A record ends here only when a reading shows its light back, or changed by a person, or when it is
+        too old (app.restore_life); until then the sweep looks again. With ``retry`` this is that second look: it
+        takes the lights it is given, and reports only those it sends a command to.
+
+        Lights recorded under the room that a reload has since taken out of it are restored too. One whose
+        new room is playing waits until that room's play ends.
         """
-        elsewhere = {light["id"] for room in self.registry.rooms if room != room_key and self.active_clients.get(room)
-                     for light in self.registry.lights_for(room)}
-        elsewhere.update(light.get("id") for light in room_lights)
-        room_lights = [*room_lights, *(light for light in self.records.recorded_lights().get(room_key, ())
-                                       if light["id"] not in elsewhere)]
-        results, targets, unknown, levels, kelvins, cleared = [], [], [], {}, {}, []
+        now, postponed = self.wall(), []
+        if not retry:
+            listed, playing = {light.get("id") for light in room_lights}, self._lights_playing()
+            moved = [light for light in self.records.recorded_lights().get(room_key, ()) if light["id"] not in listed]
+            room_lights = [*room_lights, *(light for light in moved if light["id"] not in playing)]
+            # Wanted from now on, so the sweep does it if that room never does.
+            postponed = [(light, self.records.get_restore_record(room_key, light["id"]),
+                          replace(self.records.life(light["id"]), restoring_since=now))
+                         for light in moved if light["id"] in playing]
         lights.prepare(room_lights)
-        for light in room_lights:
-            light_id = _text(light.get("id"))
-            record = self.records.get_restore_record(room_key, light_id)
-            if record is None:
-                results.append(lights.skipped_result(light, "no_record"))
-                continue
-            dim, restore = record["dim_percent"], record["restore_percent"]
-            restore_kelvin, dim_kelvin = record.get("restore_kelvin"), record.get("dim_kelvin")
-            reading = lights.StateReading.failed()
-            # Whether the colour temperature is still the one the dim set, and not picked by hand.
-            colour_is_ours = False
-            if record["was_off"]:
-                decision, reason = "skipped_was_off", "was_off"
-            else:
-                reading = lights.read_state(light)
-                colour_is_ours = restore_kelvin is not None and (not reading.ok or reading.kelvin is not None and abs(
-                    reading.kelvin - dim_kelvin) <= MANUAL_CHANGE_TOLERANCE_KELVIN)
-                if not reading.ok:
-                    decision = "restore_without_read"
-                    reason = "state_unknown" if record["was_off"] is None else "read_failed"
-                elif not reading.on:
-                    decision, reason = "skipped_manual_change", "turned_off"
-                elif abs(reading.brightness - dim) > MANUAL_CHANGE_TOLERANCE_PERCENT:
-                    decision, reason = "skipped_manual_change", "brightness_changed"
-                    if colour_is_ours:  # the brightness picked by hand stays, the warm colour does not
-                        decision, restore = "restored", reading.brightness
-                else:
-                    decision, reason = "restored", "within_tolerance"
-            cleared.append(light_id)
-            self._decide(context, room_key, light, "restore", action_id, decision, reason, {**settings, "dim": dim},
-                         restore, reading.brightness, dim_kelvin=dim_kelvin, restore_kelvin=restore_kelvin,
-                         observed_kelvin=reading.kelvin)
-            if decision not in ("restored", "restore_without_read"):
-                results.append(lights.skipped_result(light, "light_off" if record["was_off"] else "manual_change"))
-                continue
-            # A light not known to be on, now or at the dim, gets the brightness command alone (#91, #211).
-            (unknown if reason == "state_unknown" else targets).append(light)
-            levels[light_id] = restore
-            if colour_is_ours:  # else one picked by hand stays; the brightness still goes back
-                kelvins[light_id] = restore_kelvin
-        applied = lights.apply_action("restore", targets, levels, **_colours(kelvins)) if targets else []
-        unknown_applied = lights.apply_action("restore", unknown, levels, turn_on=False) if unknown else []
-        # Clear records only after the commands: a failure earlier in the loop keeps every record for a retry.
-        for light_id in cleared:
-            self.records.delete_restore_record(room_key, light_id)
-        reported = isinstance(applied, list) and isinstance(unknown_applied, list)
-        return results + applied + unknown_applied if reported else None
+        looks = [self._look(room_key, light, retry, now) for light in room_lights]
+        known = [look for look in looks if look.record]
+        # Only now: a failure while looking changes no record.
+        for light, record, life in [*postponed, *((look.light, look.record, look.life) for look in known if look.store)]:
+            self._remember(room_key, light, record["was_off"], record, life)
+        sends = [look for look in known if look.send]
+        if retry and sends:
+            _record_queued(context, room_key, "restore", action_id, [look.light for look in sends], None)
+        for look in known:
+            if look.send or not retry:
+                record = look.record
+                self._decide(context, room_key, look.light, "restore", action_id, look.decision, look.reason,
+                             {**settings, "dim": look.dim}, record["restore_percent"], look.reading.brightness,
+                             dim_kelvin=record.get("dim_kelvin"), restore_kelvin=record.get("restore_kelvin"),
+                             observed_kelvin=look.reading.kelvin)
+        applied = self._send_restores(sends)
+        if sends:
+            self._confirm(room_key, sends, applied or [])
+        for look in known:
+            if look.ends:
+                self.records.delete_restore_record(room_key, look.light_id)
+        self._schedule_retries(known, [light["id"] for light, *_ in postponed], retry)
+        if applied is None:
+            return None
+        skipped = [lights.skipped_result(look.light, look.skipped) for look in looks if not look.send]
+        return applied if retry else skipped + applied
+
+    def _look(self, room_key, light, retry, now):
+        """Read one light and decide what its restore does. Sends nothing and changes nothing."""
+        light_id = _text(light.get("id"))
+        record, life = self.records.get_restore_record(room_key, light_id), self.records.life(light_id)
+        if record is None:
+            return _Look(light, light_id, skipped="no_record")
+        look = _Look(light, light_id, record, life, dim=record["dim_percent"])
+        if not record["was_off"]:
+            look.reading = lights.read_state(light)
+            look.standing = restore_life.standing(record, life, look.reading, now)
+        standing, first, stored = look.standing, life.restoring_since is None, life
+        life = restore_life.seen(life, standing, now)
+        look.colour = record.get("restore_kelvin") is not None and (
+            standing in (UNREAD, LATE) or restore_life.colour_is_ours(record, life, look.reading))
+        look.decision, look.reason, look.send, look.skipped = {
+            None: ("skipped_was_off", "was_off", False, "light_off"),
+            # Not known to be on: the brightness command alone, and only until one was delivered.
+            UNREAD: ("restore_without_read", "state_unknown" if record["was_off"] is None else "read_failed",
+                     first or life.undelivered, "restore_pending"),
+            OFF: ("skipped_manual_change", "turned_off", False, "manual_change"),
+            BACK: ("restored", "already_back", False, "already_back"),
+            DIMMED: ("restored", "within_tolerance", True, None),
+            LATE: ("restored", "reported_late", not retry or life.undelivered, "restore_pending"),
+            UNSURE: ("skipped_manual_change", "brightness_changed", False, "manual_change"),
+            # The brightness picked by hand stays, the warm colour does not.
+            CHANGED: ("restored" if look.colour else "skipped_manual_change", "brightness_changed", look.colour,
+                      "manual_change"),
+        }[standing]
+        # Too soon after a command, a hub may show what it was told and not what the light did.
+        look.ends = not look.send and (standing in (None, CHANGED) or standing == BACK and not life.unsettled(now)
+                                       or standing == OFF and life.seen_back)
+        if not look.ends and standing in (OFF, DIMMED, CHANGED, UNREAD) and restore_life.time_is_up(stored, now):
+            self._look_at_old(look, room_key, stored, retry)
+        if look.send and retry and standing == DIMMED and life.restore_sent:
+            look.pause = max(life.commanded_at + self._retries.get(light_id, (0, 0))[1] - now, 0)
+            look.send = not look.pause
+        look.store = not look.ends and (look.send or first or life != stored)
+        since = now if first else life.restoring_since
+        look.untouched = look.life = replace(life, restoring_since=since)
+        if look.send:
+            if standing == CHANGED:
+                level = look.reading.brightness
+                look.record = record = {**record, "restore_percent": level, "dim_percent": level}
+            look.life = restore_life.commanded(record, life, look.reading, now, since)
+        return look
+
+    def _look_at_old(self, look, room_key, life, retry):
+        """The record's time is up: one last restore for a light that is as the dim left it, then it ends."""
+        if look.standing == UNREAD:  # the hub may have started with us, so it gets some minutes to answer
+            wait = self._retries.get(look.light_id, (0, 0))[1] if retry else 0
+            if wait < restore_life.RETRY_MAX_SECONDS:
+                return
+        elif look.standing == DIMMED and life.off_since is None and not (retry and restore_life.last_restore_sent(life)):
+            return
+        if look.standing == DIMMED and life.off_since is not None:  # somebody switched it on again since
+            look.decision, look.reason, look.skipped = "skipped_manual_change", "turned_off", "manual_change"
+        elif look.standing == CHANGED:
+            look.decision, look.colour = "skipped_manual_change", False
+        else:
+            logger.warning("room=%s reason=restore_gave_up id=%s state=%s", room_key, look.light_id, look.standing)
+        look.ends, look.send = True, False
+
+    @staticmethod
+    def _send_restores(sends):
+        """The commands for these looks; None when the backend reports nothing. Only a light just read as on
+        gets ``turn``: any other may be off."""
+        levels = {look.light_id: look.record["restore_percent"] for look in sends}
+        kelvins = {look.light_id: look.record["restore_kelvin"] for look in sends if look.colour}
+        on = [look.light for look in sends if look.standing != UNREAD]
+        blind = [look.light for look in sends if look.standing == UNREAD]
+        applied = lights.apply_action("restore", on, levels, **_colours(kelvins)) if on else []
+        blind_applied = lights.apply_action("restore", blind, levels, turn_on=False) if blind else []
+        return applied + blind_applied if isinstance(applied, list) and isinstance(blind_applied, list) else None
+
+    def _confirm(self, room_key, sends, applied):
+        """Store how the commands went, and which lights show it. That ends no record: a later look does."""
+        now, results = self.wall(), {result.target_id: result for result in applied}
+        failed = {light_id for light_id, result in results.items() if result.outcome == "failed"
+                  or result.outcome == "skipped" and result.reason not in NOTHING_TO_DELIVER}
+        self.records.set_commanded([look.light_id for look in sends], now, failed)
+        for look in sends:
+            look.failed = look.light_id in failed
+            reason = results[look.light_id].reason if look.light_id in results else None
+            if reason == "brightness_only_unsupported":  # not commanded after all (hass)
+                self._remember(room_key, look.light, look.record["was_off"], look.record, look.untouched)
+            elif reason == "unsupported_brand":  # never dimmed either, so there is nothing to wait for
+                look.ends = True
+            elif look.standing in (DIMMED, CHANGED):  # it showed the dim, so showing the original is news
+                if restore_life.standing(look.record, look.life, lights.read_state(look.light), now) == BACK:
+                    self._remember(room_key, look.light, look.record["was_off"], look.record,
+                                   replace(look.life, commanded_at=now, undelivered=look.failed, seen_back=True))
+
+    def _schedule_retries(self, known, postponed, retry):
+        """Look again at every light whose record did not end: soon after a command that may have arrived, ever
+        later while reads or commands fail. The commands themselves come ever later in both cases."""
+        with self._lock:
+            now = self.clock()
+            for look in known:
+                _, wait = self._retries.pop(look.light_id, (now, 0))
+                if look.pause:
+                    self._retries[look.light_id] = now + look.pause, wait
+                elif not look.ends:
+                    failing = look.send or look.standing == UNREAD
+                    wait = restore_life.next_wait(wait if retry else 0) if failing else 0
+                    soon = not wait or look.send and not look.failed
+                    self._retries[look.light_id] = now + (restore_life.RETRY_SECONDS if soon else wait), wait
+            self._retries.update((light_id, (now, 0)) for light_id in postponed)
 
     def apply(self, room_key: str, action: str, room_lights=None, audit_context=None, action_id=None, settings=None,
               automation_source=None):
@@ -645,8 +951,12 @@ class PlaybackState:
                 results = self._restore(room_key, room_lights, settings, audit_context, action_id)
             else:
                 results = lights.apply_action(action, room_lights)
+            if action == "restore":
+                self._failures.pop(("room", room_key), None)
             logger.info("room=%s action=%s lights=%d", room_key, action, len(room_lights))
         except Exception:
+            if action == "restore":
+                self._try_again(room_key)
             logger.error("reason=dispatcher_action_failed operation=apply action=%s", lights.diagnostic_action(action))
             _summary(audit_context, "failed", "dispatcher_error", room_key, action, action_id)
             return

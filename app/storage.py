@@ -103,7 +103,9 @@ def _add_column(table, name, definition):
 
 
 def _create_restore_details(conn):
-    """What light_restore_records cannot hold, and each room's player; app.db.RestoreRecords pairs records and details by ``recorded_at``.
+    """What light_restore_records cannot hold, and each room's player.
+
+    app.db.RestoreRecords pairs records and details by ``recorded_at``.
 
     A table of its own, so an earlier release still runs on the file: it inserts
     light_restore_records rows by position, and a details row it left behind matches none of them.
@@ -118,8 +120,35 @@ def _create_restore_details(conn):
     light TEXT NOT NULL,
     PRIMARY KEY (room, light_id)
 )""")
+    _create_room_players(conn)
+
+
+def _create_room_players(conn):
     # Each room's player as of the last valid rooms file, so a restart recognizes a renamed room.
     conn.execute("CREATE TABLE IF NOT EXISTS room_players (room TEXT PRIMARY KEY, player TEXT NOT NULL)")
+
+
+def _create_restore_life(conn):
+    """Where each restore record is in its life; app.restore_life has the rule.
+
+    Paired with its record by ``recorded_at`` like light_restore_details, for the same reason.
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS light_restore_life (
+    light_id TEXT PRIMARY KEY,
+    recorded_at TEXT NOT NULL,
+    restoring_since REAL,
+    restore_sent INTEGER NOT NULL CHECK(restore_sent IN (0, 1)),
+    commanded_at REAL,
+    undelivered INTEGER NOT NULL CHECK(undelivered IN (0, 1)),
+    before TEXT NOT NULL
+)""")
+
+
+def _complete_restore_life(conn):
+    """When each record's clocks started, and the room_players table a file from an early build of step 5 lacks."""
+    _add_column("light_restore_life", "dimmed_at", "REAL")(conn)
+    _add_column("light_restore_life", "off_since", "REAL")(conn)
+    _create_room_players(conn)
 
 
 # Migration N is MIGRATIONS[N - 1]; a file at user_version N has run 1..N. Never edit
@@ -133,6 +162,9 @@ MIGRATIONS = (
     _add_column("events", "attachments", "TEXT"),
     _add_column("audit_events", "detail", "TEXT"),
     _create_restore_details,
+    _create_restore_life,
+    _complete_restore_life,
+    _add_column("light_restore_life", "seen_back", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
