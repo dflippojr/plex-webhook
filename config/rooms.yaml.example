@@ -41,6 +41,8 @@
 # URL and token come from HASS_URL/HASS_TOKEN in `.env`. Home Assistant has no
 # brightness-only call, so a dim never switches on a hass light whose state
 # could not be read.
+# List single lamps, never a group: a group reads as on when one member is on,
+# and a command switches on every member. Groups are refused (group_unsupported).
 #
 # Optional `model` field (Govee only): the device SKU (e.g. "H6159"),
 # found in the Govee Home app under the device's settings. Only needed

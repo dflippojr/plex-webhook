@@ -318,7 +318,8 @@ events, the light restore records and the [audit trail](docs/audit.md).
   replaced seeding indexes are dropped, and `events.raw_truncated`,
   `events.attachments` and `audit_events.detail` are added if missing. Step 5
   adds the `light_restore_details` and `room_players` tables; pending restore
-  records are kept and work as before. Rows are kept. Webhook, audit and restore-record writes run no DDL.
+  records are kept and work as before. Step 6 adds the `light_restore_life` table for
+  them. Rows are kept. Webhook, audit and restore-record writes run no DDL.
 - **WAL.** Startup puts the file in WAL mode, so a reader (the audit CLI, a
   backup, `list` paused in a pager) never blocks a webhook or audit write. If
   the file cannot switch (another process holds it open, or it sits on a
@@ -351,7 +352,7 @@ events, the light restore records and the [audit trail](docs/audit.md).
   `plex_events.db` (see the media-tracker-sync note in `docs/audit.md`) needs
   that access too.
 - **Rollback.** An earlier release runs on the WAL file unchanged, pending restore
-  records included (it ignores the two tables of step 5; do not do this during a
+  records included (it ignores the tables of steps 5 and 6; do not do this during a
   [dry run](#dry-run-a-rehearsal-that-changes-nothing)). To convert the
   file back to rollback-journal mode, stop the service and run, as uid 10001,
   `python -c "import sqlite3; print(sqlite3.connect('/path/to/plex-webhook/data/plex_events.db').execute('PRAGMA journal_mode=DELETE').fetchone()[0])"`
@@ -516,8 +517,10 @@ still restores immediately.
 playback_idle_minutes: 360   # optional top-level, integer 1-10080, default 360 (6 hours)
 ```
 
-Player state lives in memory only, so a restart drops pending expiries; the
-room's next pause/stop still restores from its persisted records.
+Player state lives in memory only. After a restart, every room that still has a
+pending restore and no play gets the idle period as its expiry, so it is restored
+even if no pause/stop ever comes. A room that an automation dimmed is restored with
+the room that triggered it.
 
 ### Optional Plex server allow-list
 
@@ -576,7 +579,8 @@ leaving that source's automation for its own restore. An explicit `restore` entr
 a `dim` trigger still applies, as the latest trigger. Thus a brightness
 action on a restore trigger remains until the source's next restore or a newer
 action on the target. A manual brightness change or switching a light off blocks
-restoration, using the same five-point tolerance described below.
+restoration, using the same five-point tolerance described below (a light that was
+switched off gets its level back when it comes on again).
 
 Restore records and the latest source ownership are persisted in SQLite, so the
 source's next pause/stop also cleans up after a restart. Removing an automation
@@ -601,20 +605,20 @@ Govee is already percent).
   command, so it is not deliberately switched on) and the room's
   `restore_brightness_percent` is its restore value. Whether a brightness-only command
   wakes an off bulb is unverified on hardware (#3, #4). Home Assistant has no such command,
-  so an unread `hass` light is not dimmed at all. A value equal to the dim level is never
-  stored.
-- *On a re-dim* before the pending restore (an automation dimmed the room first, or the
-  service restarted), each light is read again and keeps its original value. One that was
+  so an unread `hass` light is not dimmed at all. A light already at the dim level goes
+  back to that level.
+- *On a re-dim* before the light is known to be back (an automation dimmed the room
+  first, the service restarted, or a restore has not arrived yet), each light is read
+  again and keeps its original value, unless a person has changed it since: then what it
+  shows now is its new original. One that was
   **switched off by hand** in the meantime stays off (`dim_skipped_off/turned_off`). It
-  keeps its record, so if someone switches it on again before the stop, still at the dim
-  level, it gets its original brightness back.
-- *On restore*, each recorded light is read again. If it is now off, or its brightness
-  differs from the dim level by **more than 5 points**, it was changed by hand and is
-  left alone; within 5 points (inclusive) it is set to its stored value. If that read
-  fails, what the dims before it saw decides. A light last seen **on** is restored and
-  switched on. A light that could not be read at all, or was last seen off, gets the brightness command alone, so a light that
-  is off stays off (`restore_without_read/state_unknown`). The record is cleared after
-  the decision.
+  keeps its record.
+- *On restore*, each recorded light is read again. If its brightness differs from the dim
+  level by **more than 5 points**, it was changed by hand and is left alone; within 5
+  points (inclusive) it is set to its stored value. If it is off, it stays off. If that
+  read fails, the light may have been switched off since, so it gets the brightness
+  command alone (`restore_without_read`), once; an unread `hass` light gets nothing yet.
+  Only a light that was just read as **on** is ever sent a `turn` command.
 - *Colour temperature.* With `dim_color_temp_kelvin`, a dim also warms each light that
   currently shows a colour temperature (only `hass` lights report one), no further than
   the light can go, and the restore puts the original back. A light showing a colour, or
@@ -622,9 +626,30 @@ Govee is already percent).
   dimmed (more than 150 K from what the dim set), the restore leaves it and puts back only
   the brightness. If the brightness was changed by hand, that stays and only the colour
   goes back (`restored/brightness_changed`).
-- A light has one record, in the `light_restore_records` and `light_restore_details`
-  tables of the SQLite database, so a restart between dim and restore still restores (the next
-  pause/stop of that room's player triggers it).
+- *When a restore is done.* A light has one record, in SQLite, from its dim until
+  **a reading shows it is back, or shows that a person changed it**, and not before. What a
+  command returned never ends a record, and neither does a failed read. Until then the
+  30-second background check looks again, and so does the room's next pause/stop:
+  - A light still at the dim level (a failed or lost command) is sent its restore again.
+    A light that cannot be read is only read again (and gets the brightness command alone
+    again if the last one is known to have failed). While that keeps failing, the waits
+    double from 30 seconds up to 15 minutes.
+  - A light that is **off** is left off and looked at every 30 seconds. When it comes on
+    at the dim level, it gets its original level back.
+  - For 30 seconds after a command, a light or its hub may still report an older state.
+    Such a reading ends nothing and is not taken for a change by hand. A level that is
+    neither the old nor the new one is looked at once more after those 30 seconds.
+  - A room that is playing again waits for its own next restore, with its original levels.
+  - After **24 hours** the service gives up and logs `reason=restore_gave_up` with the
+    room and the light's id. A restore that a database error or a full queue stopped is
+    run again in the same way.
+
+  The rule is in `app/restore_life.py`.
+- *Groups.* **List single lamps, not groups.** A Home Assistant group reads as on when one
+  member is on, and a command to it switches on every member. A light entity that says it is
+  a group (it lists member entities, or is a Hue or deCONZ group) is refused: never dimmed or
+  recorded, `skipped/group_unsupported` in the audit trail and `reason=group_unsupported`
+  in the log. A group that does not say so in its state cannot be recognized.
 - Reads: Govee LAN `devStatus`, then the Govee cloud state API (needs `GOVEE_API_KEY` and
   the light's `model`); Tuya local `status()`, then the Tuya cloud status API.
 - Tuya data points are **unverified on real hardware ([#4](https://github.com/dflippojr/plex-webhook/issues/4))**: the switch
@@ -680,7 +705,7 @@ counted in `plex_dispatcher_light_results_total{room,brand,transport,outcome}`, 
 
 - `brand`: `govee`, `tuya`, `hass` or `other` (any other configured brand).
 - `transport`: `lan`, `local`, `cloud`, `hub` (Home Assistant) or `none`. A light the dispatcher chose not to touch
-  (`no_record`, `light_off`, `manual_change`) counts as `transport="none", outcome="skipped"`.
+  (`no_record`, `light_off`, `manual_change`, `already_back`, `restore_pending`, `group_unsupported`) counts as `transport="none", outcome="skipped"`.
 - `outcome`: `command_sent`, `request_accepted_by_transport`, `unconfirmed`, `failed` or
   `skipped`. Outcomes are transport evidence, **never observed bulb state**:
   `command_sent` means Govee LAN UDP datagrams were sent with no acknowledgement, and
