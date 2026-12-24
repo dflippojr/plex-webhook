@@ -397,6 +397,8 @@ class PlaybackState:
             if room_key in self._owed:
                 self._owed.remove(room_key)
                 self._owed.add(heir)
+            if ("room", room_key) in self._failures:
+                self._failures["room", heir] = self._failures.pop(("room", room_key))
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=move_room")
             self._try_again(room_key)
@@ -407,13 +409,15 @@ class PlaybackState:
         try:
             if room_key not in self.records.recorded_lights() and not self.records.automation_targets(room_key):
                 self._owed.discard(room_key)
+                self._failures.pop(("room", room_key), None)
                 return
             owner = self.records.automation_owner(room_key)
             with self._lock:
                 if not self._occupied(room_key):  # else it plays again, and that play ends in a restore
-                    # A room that a playing room's automation dimmed is restored with that one, if it still can be.
+                    # A room that a playing room's automation dimmed is restored with that one, if it still can be,
+                    # and if that one is dimmed itself: in daylight its stop restores only what has failed.
                     self.dispatch_lifecycle(room_key, "restore", context, entries, own=(
-                        room_key not in self.registry.rooms or not self._occupied(owner)))
+                        room_key not in self.registry.rooms or not self._keeps_dim(owner)))
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=restore")
             self._try_again(room_key)
@@ -635,14 +639,18 @@ class PlaybackState:
         """Run on the same worker as playback actions; automation actions never emit triggers."""
         try:
             now = sun if sun and event == "dim" else _Sun()  # for a target that dims only after sunset
+            only = None
             if sun and sun.up():  # the room did not dim, so nothing follows from its play, nor from its stop
-                if source not in self._owed:
-                    return
-                event, entries = "restore", ending  # but an earlier film did, and its restore is still owed
+                event, entries = "restore", ending  # but for what an earlier film's restore still owes
+                if source not in self._owed:  # that ran to its end, but may have failed for a target
+                    only, entries = {room for what, room in list(self._failures) if what == "room"}, []
+                    if not only:
+                        return
             if event == "dim":
                 self._owed.add(source)
             if event == "restore":
-                for target in sorted(self.records.automation_targets(source)):
+                targets = set(self.records.automation_targets(source))
+                for target in sorted(targets if only is None else targets & only):
                     self._automation_action(source, target, "restore", snapshots, blocked, context, now)
             for entry in entries:
                 # A restore trigger's explicit restore yields to a newer source's automation on the target.
