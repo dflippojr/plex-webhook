@@ -1,6 +1,9 @@
 """Dimming only when the sun is down (#220). The sun comes from the hub's ``sun.sun``; an unclear answer dims."""
 import http.server
 import itertools
+import os
+import random
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -9,11 +12,12 @@ import pytest
 import requests
 
 from app import lights
+from app.db import RestoreRecords
 from conftest import payload
 from conftest import records as audited
 from test_hass import TOKEN, URL, hub  # noqa: F401 (hub is a fixture)
 from test_pause_level import AUTOMATED, DEN, MINUTE, lamp, levels  # noqa: F401
-from test_restore_life import failing, house, later, records, reload, send, settle, start  # noqa: F401
+from test_restore_life import Lamp, failing, house, later, records, reload, send, settle, start  # noqa: F401
 
 SUNSET = "    dim_only_after_sunset: true\n    plex"
 ROOM = DEN.replace("    plex", SUNSET, 1)
@@ -264,6 +268,220 @@ def test_no_events_on_a_busy_worker_leave_a_light_dimmed(house, start, lamp, sky
         send(service, "media.stop")
         assert house_levels(house) == [80, 80, 30], events
         later(service, house, MINUTE)
+
+
+# --- one target whose restore failed (third review of #221) ----------------------------------------------------
+
+
+def failing_once_for(monkeypatch, room):
+    """The first action on the room's lights meets a locked database. The rest of its batch does not."""
+    real, failed = RestoreRecords.set_automation_owner, []
+
+    def locked_once(self, target, *args, **kwargs):
+        if target == room and not failed:
+            failed.append(target)
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, target, *args, **kwargs)
+    monkeypatch.setattr(RestoreRecords, "set_automation_owner", locked_once)
+    return failed
+
+
+def after_a_failed_target(start, sky, monkeypatch, pause_level, end):  # noqa: F811
+    text = AUTOMATED.replace("    plex", SUNSET, 1)
+    text = text if pause_level else text.replace("    pause_brightness_percent: 50\n", "")
+    service = start(text)
+    send(service, "media.play")
+    failed = failing_once_for(monkeypatch, "hall")
+    if end != "media.stop":
+        sky.up = True
+    send(service, "media.pause" if end != "media.stop" else end)
+    if end == "media.resume":
+        send(service, end)
+    sky.up = True
+    assert failed
+    return service, text
+
+
+@pytest.mark.parametrize("pause_level, end", [(True, "media.resume"), (True, "media.stop"), (False, "media.stop")])
+def test_a_target_whose_restore_failed_is_restored_in_a_daylight_film(house, start, lamp, sky, monkeypatch,  # noqa: F811
+                                                                      pause_level, end):
+    service, _ = after_a_failed_target(start, sky, monkeypatch, pause_level, end)
+    if end == "media.stop":
+        send(service, "media.play")
+    later(service, house, 2 * MINUTE)
+    assert house_levels(house) == [80, 80, 30], "the film goes on for hours yet"
+    house.commands.clear()
+    send(service, "media.stop")
+    assert house.commands == []
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_retry_that_comes_before_the_sun_was_read_is_not_the_last_one(house, start, lamp, sky, monkeypatch,  # noqa: F811
+                                                                        rooms_file, renamed):
+    """The play has arrived, so the target seems to wait for its source; that one then turns out not to dim."""
+    service, text = after_a_failed_target(start, sky, monkeypatch, True, "media.stop")
+    if renamed:
+        reload(service, rooms_file, text.replace("hall", "landing"))
+        house.now = service.playback._expiries["landing"][0] - 30
+    release = threading.Event()
+    service.queue.submit(release.wait, 10)
+    house.now += 30
+    service.expire_idle_players()
+    service.playback.handle_event(payload("media.play", "Player A"))
+    release.set()
+    settle(service)
+    later(service, house, 2 * MINUTE)
+    send(service, "media.stop")
+    later(service, house, 5 * MINUTE)
+    assert house_levels(house)[:2] == [80, 80], "lamp left dimmed"
+
+
+def test_a_renamed_target_whose_restore_failed_is_restored(house, start, lamp, sky, monkeypatch, rooms_file):  # noqa: F811
+    service, text = after_a_failed_target(start, sky, monkeypatch, True, "media.stop")
+    reload(service, rooms_file, text.replace("hall", "landing"))
+    send(service, "media.play")
+    later(service, house, 2 * MINUTE)
+    send(service, "media.stop")
+    later(service, house, 5 * MINUTE)
+    assert house_levels(house)[:2] == [80, 80], "lamp left dimmed"
+
+
+# --- many orders of events, sunrise and one error (third review of #221) --------------------------------------
+
+TARGET = """
+rooms:
+  den:
+    pause_brightness_percent: 50
+    dim_only_after_sunset: true
+    plex_clients: [{title: Player A}]
+    lights: [{brand: hass, id: light.a}, {brand: hass, id: light.b}]
+  hall: {plex_clients: [{title: Player B}], lights: [{brand: hass, id: light.c}]}
+automations:
+  - {trigger: {room: den, event: dim}, target_room: hall, action: 40}
+"""
+
+
+OPERATIONS = ["recorded_lights", "automation_targets", "automation_owner", "automation_owners", "get_restore_record", "life",
+              "put_restore_record", "delete_restore_record", "set_commanded", "set_automation_owner"]
+
+
+class Walk:
+    """Films with events in a random order, for a source with a target; each has a sunrise and one error somewhere.
+
+    The events find the worker idle, or busy with something before them, or in the middle of a light action.
+    """
+
+    def __init__(self, seed, house, start, sky):  # noqa: F811
+        self.rng, self.house, self.sky, self.log, self.inside = random.Random(seed), house, sky, [], []
+        self.levels = {"light.a": 80, "light.b": 63, "light.c": 90}
+        house.lamps.clear()
+        house.lamps.update({light_id: Lamp(level) for light_id, level in self.levels.items()})
+        text = TARGET if self.rng.random() < 0.7 else TARGET.replace("    pause_brightness_percent: 50\n", "")
+        self.say("pause level", text is TARGET)
+        self.service = start(text)
+        self.failing = None  # [the operation on the database that fails next, after so many that work]
+        for name in OPERATIONS:
+            setattr(self.service.records, name, self.unreliable(name, getattr(self.service.records, name)))
+        self.read, house.read_state = house.read_state, self.read_state
+
+    def say(self, *what):
+        self.log.append(" ".join(map(str, what)))
+
+    def unreliable(self, name, operation):
+        def call(*args, **kwargs):
+            if self.failing and self.failing[0] == name:
+                self.failing[1] -= 1
+                if self.failing[1] < 0:
+                    self.failing = None
+                    self.say("  the database is locked, once:", name, *args[:2])
+                    raise sqlite3.OperationalError("database is locked")
+            return operation(*args, **kwargs)
+        return call
+
+    def read_state(self, light, timeout):
+        while self.inside:
+            self.inside.pop(0)()
+        return self.read(light, timeout)
+
+    def event(self, name):
+        self.say(" ", name, "sun up" if self.sky.up else "sun down")
+        self.service.playback.handle_event(payload(name, "Player A"))
+
+    def sweep(self):
+        self.say("  sweep")
+        self.service.expire_idle_players()
+
+    def sunrise(self):
+        self.sky.up = True
+        self.say("  sunrise")
+
+    def error(self):
+        """The next command to one lamp fails, or one of the next operations on the database."""
+        if self.rng.random() < 0.85:
+            # Half of the time the one that every action starts with: it takes a whole action with it.
+            self.failing = [self.rng.choice([*OPERATIONS, *["set_automation_owner"] * 8]), self.rng.randrange(4)]
+        else:
+            light_id = self.rng.choice(sorted(self.levels))
+            self.say("  misses its next command:", light_id)
+            lamp, apply = self.house.lamps[light_id], self.house.apply
+            lamp.miss = True
+
+            def once(action, light, *args, **kwargs):
+                result = apply(action, light, *args, **kwargs)
+                if light["id"] == light_id:
+                    lamp.miss, self.house.apply = False, apply
+                return result
+            self.house.apply = once
+
+    def film(self):
+        rng, self.sky.up = self.rng, False
+        self.say("a new evening")
+        steps = [lambda name=name: self.event(f"media.{name}") for name in
+                 rng.choices(["play", "pause", "resume", "stop"], [3, 3, 3, 2], k=rng.randrange(2, 8))]
+        for extra in (self.error, *[self.sweep] * rng.randrange(3)):
+            steps.insert(rng.randrange(len(steps) + 1), extra)
+        steps.insert(rng.randrange(len(steps) // 2 + 1), self.sunrise)
+        self.event("media.play")
+        settle(self.service)
+        while steps:
+            some, steps = steps[:(size := rng.choice([1, 1, 2, 3]))], steps[size:]
+            how = rng.choice(["idle", "busy", "inside"])
+            self.say(how)
+            if how == "inside":
+                self.inside += some[1:]
+                some[0]()
+            else:
+                release = threading.Event()
+                if how == "busy":
+                    self.service.queue.submit(release.wait, 10)
+                for step in some:
+                    step()
+                release.set()
+            settle(self.service)
+            while self.inside:  # no light was read
+                self.inside.pop(0)()
+                settle(self.service)
+            seconds = rng.choice([0, 0, 5, 40, 90])
+            self.say("wait", seconds)
+            later(self.service, self.house, seconds)
+        self.event("media.stop")
+        settle(self.service)
+        later(self.service, self.house, 5 * MINUTE)
+
+    def left(self):
+        found = {light_id: lamp.level for light_id, lamp in self.house.lamps.items()}
+        return "" if found == self.levels else "\n".join([f"{found}, not {self.levels}", *self.log])
+
+
+WALKS = range(int(os.environ.get("WALK_SEED", 0)), int(os.environ.get("WALK_SEED", 0)) + int(os.environ.get("WALK_RUNS", 15)))
+
+
+@pytest.mark.parametrize("seed", WALKS)
+def test_every_light_is_back_a_few_minutes_after_the_last_stop(house, start, lamp, sky, seed):  # noqa: F811
+    walk = Walk(seed, house, start, sky)
+    for _ in range(12):
+        walk.film()
+        assert not walk.left(), walk.left()
 
 
 # --- the read itself ----------------------------------------------------------------------------------------------
