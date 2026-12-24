@@ -270,7 +270,7 @@ def test_no_events_on_a_busy_worker_leave_a_light_dimmed(house, start, lamp, sky
         later(service, house, MINUTE)
 
 
-# --- one target whose restore failed (third review of #221) ----------------------------------------------------
+# --- one target whose restore failed (second review of #221) ----------------------------------------------------
 
 
 def failing_once_for(monkeypatch, room):
@@ -346,14 +346,44 @@ def test_a_renamed_target_whose_restore_failed_is_restored(house, start, lamp, s
     assert house_levels(house)[:2] == [80, 80], "lamp left dimmed"
 
 
-# --- many orders of events, sunrise and one error (third review of #221) --------------------------------------
+# --- a retry that comes due while the room plays (third review of #221) ----------------------------------------
+
+
+@pytest.mark.parametrize("uuid", ["listed", "another", None])
+@pytest.mark.parametrize("text, broken, before", [
+    (AUTOMATED.replace("{title: Player A}", "{title: Player A, uuid: listed}"), "automation_targets", [80, 40, 80]),
+    (DEN, "set_automation_owner", [50, 80, 80]),
+], ids=["automations", "own lights"])
+def test_a_retry_in_a_daylight_film_does_not_forget_who_plays(house, start, lamp, sky, monkeypatch,  # noqa: F811
+                                                              text, broken, before, uuid):
+    """Only that player's stop ends the film, if it reports a uuid that the room does not list."""
+    service = start(text.replace("    plex", SUNSET, 1))
+
+    def event(name):
+        service.playback.handle_event(payload(name, "Player A", uuid=uuid))
+        settle(service)
+    event("media.play")
+    event("media.pause")
+    sky.up = True
+    with monkeypatch.context() as patch:
+        failing(patch, broken)
+        event("media.resume")
+    later(service, house, 2 * MINUTE)
+    assert house_levels(house) == before
+    event("media.stop")
+    later(service, house, MINUTE)
+    assert house_levels(house)[:2] == [80, 80], "the stop was ignored"
+    assert not service.playback._occupied("den")
+
+
+# --- many orders of events, sunrise and one error (second review of #221) -------------------------------------
 
 TARGET = """
 rooms:
   den:
     pause_brightness_percent: 50
     dim_only_after_sunset: true
-    plex_clients: [{title: Player A}]
+    plex_clients: [{title: Player A, uuid: listed}]
     lights: [{brand: hass, id: light.a}, {brand: hass, id: light.b}]
   hall: {plex_clients: [{title: Player B}], lights: [{brand: hass, id: light.c}]}
 automations:
@@ -369,6 +399,7 @@ class Walk:
     """Films with events in a random order, for a source with a target; each has a sunrise and one error somewhere.
 
     The events find the worker idle, or busy with something before them, or in the middle of a light action.
+    One player shows the whole film: with the uuid that the room lists, with another one, or with none.
     """
 
     def __init__(self, seed, house, start, sky):  # noqa: F811
@@ -405,7 +436,7 @@ class Walk:
 
     def event(self, name):
         self.say(" ", name, "sun up" if self.sky.up else "sun down")
-        self.service.playback.handle_event(payload(name, "Player A"))
+        self.service.playback.handle_event(payload(name, "Player A", uuid=self.uuid))
 
     def sweep(self):
         self.say("  sweep")
@@ -435,7 +466,8 @@ class Walk:
 
     def film(self):
         rng, self.sky.up = self.rng, False
-        self.say("a new evening")
+        self.uuid = rng.choice(["listed", "another", None])
+        self.say("a new evening, the player's uuid:", self.uuid)
         steps = [lambda name=name: self.event(f"media.{name}") for name in
                  rng.choices(["play", "pause", "resume", "stop"], [3, 3, 3, 2], k=rng.randrange(2, 8))]
         for extra in (self.error, *[self.sweep] * rng.randrange(3)):
@@ -473,7 +505,7 @@ class Walk:
         return "" if found == self.levels else "\n".join([f"{found}, not {self.levels}", *self.log])
 
 
-WALKS = range(int(os.environ.get("WALK_SEED", 0)), int(os.environ.get("WALK_SEED", 0)) + int(os.environ.get("WALK_RUNS", 15)))
+WALKS = range(int(os.environ.get("WALK_SEED", 0)), int(os.environ.get("WALK_SEED", 0)) + int(os.environ.get("WALK_RUNS", 20)))
 
 
 @pytest.mark.parametrize("seed", WALKS)
