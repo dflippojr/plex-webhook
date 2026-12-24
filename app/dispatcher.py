@@ -904,7 +904,7 @@ class PlaybackState:
         if earlier:
             records.set_commanded(earlier, self.wall())
         if "pause" in settings:
-            self._settle(room_key, unsure)
+            self._settle(room_key, unsure, dimmed=room_lights)
         if not isinstance(applied, list) or not isinstance(unread_applied, list):
             return None
         for result in applied + unread_applied:
@@ -967,15 +967,24 @@ class PlaybackState:
         applied = lights.apply_action("dim", targets, levels) if targets else []
         if targets:
             self.records.set_commanded(levels, self.wall())
-        self._settle(room_key, unsure)
+        self._settle(room_key, unsure, dimmed=room_lights)
         return results + applied if isinstance(applied, list) else None
 
-    def _settle(self, room_key, unsure, last_wait=0):
-        """Look at a dimmed room again once its lights have settled; see ``_look_again``."""
+    def _settle(self, room_key, unsure, last_wait=0, dimmed=None):
+        """Look at a dimmed room again once its lights have settled; see ``_look_again``.
+
+        ``dimmed``: the lights that a dim or a pause has just decided about, which starts the waits anew. Without
+        it, a look asks to be made again, and may be older than a dim that has asked for one since: that one's
+        time stands. Either way the lights that somebody else waits for are kept.
+        """
         with self._lock:
             if room_key in self.pending_rooms:
-                wait = restore_life.next_wait(last_wait)
-                self._settling[room_key] = self.clock() + wait, wait, frozenset(unsure)
+                due, wait, waiting = self._settling.get(room_key, (None, 0, frozenset()))
+                if due is None or dimmed is not None:
+                    wait = restore_life.next_wait(last_wait)
+                    due = self.clock() + wait
+                decided = {_text(light.get("id")) for light in dimmed or ()}
+                self._settling[room_key] = due, wait, waiting - decided | frozenset(unsure)
 
     def _look_again(self, room_key, last_wait, unsure, context):
         """Some time after a dim in a room with a pause level: what did its lights make of it?
