@@ -224,6 +224,30 @@ def test_a_restore_that_failed_just_before_a_pause_does_not_shorten_it(house, st
     assert lamp.level == 80
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_late_load_does_not_bring_back_a_pause_that_a_stop_ended(house, start, lamp, monkeypatch, renamed):  # noqa: F811
+    service = start(DEN)
+    send(service, "media.play")
+    send(service, "media.pause")
+    with monkeypatch.context() as patch:
+        failing(patch, "automation_owners")
+        failing(patch, "players")
+        service = start(DEN.replace("den:", "studio:") if renamed else None)
+    read = service.records.pauses
+
+    def then_a_stop():
+        found = read()
+        service.playback.handle_event(payload("media.stop", "Player A"))
+        return found
+    monkeypatch.setattr(service.records, "pauses", then_a_stop)
+    lamp.miss = True  # the stop's restore does not arrive
+    later(service, house, 30)
+    lamp.miss = False
+    assert not service.playback._paused
+    later(service, house, 90)
+    assert lamp.level == 80, "the retry waits for a film that is over"
+
+
 # --- a person ----------------------------------------------------------------------------------------------
 
 
