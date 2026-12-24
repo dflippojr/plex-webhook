@@ -471,13 +471,16 @@ level, so that people can find the kitchen, and a resume dims them again.
   dimmed colour temperature stays warm until the full restore.
 - A stop ends in the normal full restore. So does a pause longer than `pause_limit_minutes`
   (default 10). The limit counts from the pause, also when the service restarts meanwhile. A
-  resume after it dims the room as a new film does.
+  resume after it dims the room as a new film does. If the pause can only be read some time
+  after a restart, a stop or play that came in before that counts, and not the old pause.
 - The room's `restore` automations fire at that full restore or at the stop, never at the
   pause level. The rooms that its `dim` automations dimmed stay dimmed until then too, and
   other rooms' automations skip a paused room as they skip a playing one.
 - A light that a person changes, in the film or in the pause, is left alone until the film
   ends: a resume does not dim it and the stop does not restore it. One that may just be slow
   to report is looked at again after 30 seconds or more, and then gets the level it missed.
+  A look that fails, for example on a database error, is made again, with the same waits as a
+  restore that fails.
 - A light whose level could not be read before the dim or at the pause stays dimmed in the
   pause, since nobody knows how bright it may get, or whether a person changed it.
 - What it cannot tell: a light that a person sets back to the level it had before the last
@@ -488,7 +491,10 @@ Assistant hub (`HASS_URL` and `HASS_TOKEN`) for the state of its `sun.sun` entit
 
 - *Sun up* (`above_horizon`): the room does not dim, its automations do not fire, and the
   later pause or stop changes nothing. An automation of another room does not dim it either.
-  A film that did dim the room and is resumed in daylight ends in the full restore.
+  The exception is what an earlier film dimmed and what is not restored yet: a film resumed in
+  daylight ends in the full restore, with the `restore` automations. The same goes for a
+  restore that failed, or that a new play replaced while it waited in the queue: the daylight
+  play does it, or else its pause or stop.
 - *Sun down* (`below_horizon`): the room dims as always.
 - *No hub, no such entity, any other state, an error, or no answer within
   `LIGHT_READ_TIMEOUT_S`*: the room dims as always.
