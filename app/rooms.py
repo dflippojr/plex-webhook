@@ -13,6 +13,9 @@ DEFAULT_RESTORE_PERCENT = 100
 DEFAULT_PLAYBACK_IDLE_MINUTES = 6 * 60
 MAX_PLAYBACK_IDLE_MINUTES = 7 * 24 * 60
 MIN_DIM_KELVIN, MAX_DIM_KELVIN = 1000, 6500
+# A pause at the pause level ends in the full restore after this long.
+DEFAULT_PAUSE_LIMIT_MINUTES = 10
+MAX_PAUSE_LIMIT_MINUTES = 24 * 60
 
 
 class PlayerMatch(NamedTuple):
@@ -52,7 +55,8 @@ def _key_path(path, key):
     if key in ("rooms", "plex_clients", "lights", "uuid", "title", "brand", "id", "name", "model",
                "dim_brightness_percent", "restore_brightness_percent", "switch_dp", "brightness_dp",
                "automations", "trigger", "room", "event", "target_room", "action",
-               "allowed_server_uuids", "playback_idle_minutes", "dim_media_types", "dim_color_temp_kelvin"):
+               "allowed_server_uuids", "playback_idle_minutes", "dim_media_types", "dim_color_temp_kelvin",
+               "pause_brightness_percent", "pause_limit_minutes", "dim_only_after_sunset"):
         return str(key) if path == "$" else f"{path}.{key}"
     return f"{path}.[key]"
 
@@ -124,6 +128,17 @@ def _integer(entry, field, path, low, high):
     value = entry.get(field)
     if field in entry and (type(value) is not int or not low <= value <= high):
         raise RoomConfigError([{"path": f"{path}.{field}", "code": "expected_percent" if high == 100 else "expected_integer"}])
+
+
+def _pause_and_sunset(room, path):
+    """Optional: the level on a pause, how long it lasts, and whether the room dims only when the sun is down."""
+    _integer(room, "pause_brightness_percent", path, 1, 100)
+    _integer(room, "pause_limit_minutes", path, 1, MAX_PAUSE_LIMIT_MINUTES)
+    dim = room.get("dim_brightness_percent", DEFAULT_DIM_PERCENT)
+    if room.get("pause_brightness_percent", dim) < dim:  # a pause makes a room lighter, never darker
+        raise RoomConfigError([{"path": f"{path}.pause_brightness_percent", "code": "below_dim_level"}])
+    if type(room.get("dim_only_after_sunset", False)) is not bool:
+        raise RoomConfigError([{"path": f"{path}.dim_only_after_sunset", "code": "expected_boolean"}])
 
 
 def _string_list(value, path, *, non_list_code):
@@ -233,6 +248,7 @@ def _validate(data):
         for field in ("dim_brightness_percent", "restore_brightness_percent"):
             _integer(room, field, path, 1, 100)
         _integer(room, "dim_color_temp_kelvin", path, MIN_DIM_KELVIN, MAX_DIM_KELVIN)
+        _pause_and_sunset(room, path)
         _media_types(room, path)
         for client, client_path in clients:
             uuid = _string(client, "uuid", client_path)
@@ -369,13 +385,20 @@ class RoomRegistry:
     def settings_for(self, room_key: str) -> dict:
         """Dim level and restore fallback in percent, with defaults for omitted fields.
 
-        ``dim_kelvin`` is there only when the room also dims to a colour temperature.
+        ``dim_kelvin`` is there only when the room also dims to a colour temperature, ``pause`` (percent) and
+        ``pause_limit`` (seconds) only when it has a level for a pause, and ``after_sunset`` only when it dims
+        only while the sun is down.
         """
         room = self.rooms.get(room_key) or {}
         settings = {"dim": room.get("dim_brightness_percent", DEFAULT_DIM_PERCENT),
                     "restore": room.get("restore_brightness_percent", DEFAULT_RESTORE_PERCENT)}
         if "dim_color_temp_kelvin" in room:
             settings["dim_kelvin"] = room["dim_color_temp_kelvin"]
+        if "pause_brightness_percent" in room:
+            settings["pause"] = room["pause_brightness_percent"]
+            settings["pause_limit"] = room.get("pause_limit_minutes", DEFAULT_PAUSE_LIMIT_MINUTES) * 60
+        if room.get("dim_only_after_sunset"):
+            settings["after_sunset"] = True
         return settings
 
     def lights_for(self, room_key: str) -> list:
