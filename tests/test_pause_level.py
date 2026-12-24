@@ -512,6 +512,23 @@ def test_an_unlisted_player_that_paused_the_film_can_stop_it(house, start, lamp)
     assert levels(house) == [20, 50, 80]
 
 
+def test_the_worker_never_sees_a_room_between_playing_and_paused(house, start, lamp):  # noqa: F811
+    """An event changes both under the lock, so whoever asks waits for the end of it."""
+    playback, seen = start(DEN).playback, []
+    playback.active_clients["den"] = {"Player A": house.now + HOUR}
+    ask = [threading.Thread(target=lambda question=question: seen.append(question("den")))
+           for question in (playback._occupied, playback._keeps_dim)]
+    with playback._lock:
+        playback.active_clients["den"].clear()
+        for thread in ask:
+            thread.start()
+            thread.join(0.1)
+        playback._paused["den"] = True
+    for thread in ask:
+        thread.join(10)
+    assert seen == [True, True]
+
+
 # --- automations -------------------------------------------------------------------------------------------------
 
 
