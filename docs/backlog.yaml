@@ -250,17 +250,17 @@ items:
 
   - key: dim-sunset-and-pause-level
     kind: feature
+    status: done
+    issue: 220
     title: "Lights: dim only after sunset, and to a gentler level on pause than on stop"
     body: |
-      The optional part of #216, left out of its pull request. Two per-room settings:
+      The optional part of #216. Built in #220 as per-room settings, all off by default:
 
-      - dim only after sunset. Decide where sunset comes from (the hub's `sun.sun` entity,
-        or coordinates in the gitignored rooms file) and what an unknown sun state does.
-      - on pause, go to a level between dimmed and normal instead of a full restore, and
-        never above the light's own original level. Decide when a long pause gives up, and
-        whether a pause still fires the room's `restore` automations.
-
-      Both build on the light's one restore record (`RestoreRecords` in `app/db.py`).
+      - `dim_only_after_sunset`: the sun comes from the hub's `sun.sun` entity. An unknown
+        sun state dims as before.
+      - `pause_brightness_percent` and `pause_limit_minutes`: a pause is one more dim to the
+        light's one restore record (`PlaybackState._pause` in `app/dispatcher.py`), and
+        the limit ends in the full restore. The `restore` automations wait for it.
 
   - key: remove-device-controllers
     kind: deferred
