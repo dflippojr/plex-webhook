@@ -377,13 +377,19 @@ class PlaybackState:
         return self.activating_uuids.pop(room_key, None)
 
     def _occupied(self, room_key):
-        """A film plays in the room, or is paused at its pause level: that film's end restores the room."""
-        return bool(self.active_clients.get(room_key)) or room_key in self._paused
+        """A film plays in the room, or is paused at its pause level: that film's end restores the room.
+
+        An event changes both in more than one step, so this waits for the end of it. It cannot deadlock: the
+        worker holds no other lock when it asks, and nobody waits for the worker while holding this one.
+        """
+        with self._lock:
+            return bool(self.active_clients.get(room_key)) or room_key in self._paused
 
     def _keeps_dim(self, room_key):
         """An occupied room, but for one that did not dim because the sun was up."""
-        sun = self._suns.get(room_key)
-        return self._occupied(room_key) and not (sun and sun.is_up)
+        with self._lock:
+            sun = self._suns.get(room_key)
+            return self._occupied(room_key) and not (sun and sun.is_up)
 
     def _move_room(self, room_key, heir):
         try:
