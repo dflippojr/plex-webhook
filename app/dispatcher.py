@@ -486,7 +486,10 @@ class PlaybackState:
                     logger.info("room=%s reason=pause_limit", room_key)
                     self.dispatch_lifecycle(room_key, "restore", context_factory() if context_factory else None)
                 elif due <= now:
-                    self._end_play(room_key)
+                    if self.active_clients.get(room_key):  # it plays: its stop must still be recognized
+                        del self._expiries[room_key]
+                    else:
+                        self._end_play(room_key)
                     self.queue.submit(self._restore_unplayed, room_key, context_factory() if context_factory else None,
                                       entries, on_drop=lambda reason, deadline=None, room=room_key:
                                       self._restore_dropped(room, reason))
