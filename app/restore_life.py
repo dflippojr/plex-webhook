@@ -10,6 +10,10 @@ off, a light that is still as our dim left it is sent one last restore, any othe
 record ends. Nothing starts either clock again: no stop, no play, no restart (``time_is_up``).
 
 ``standing`` is the one place that says what a reading means. A play, a stop and the sweep all ask it.
+
+A pause at a room's pause level (#220) is one more dim, to a lighter level: the record stays the same one and
+only what it says the light was set to changes. Until the film ends, a light that a person changed is
+``left_alone``: no pause or resume commands it, and the restore treats it as changed.
 """
 from dataclasses import dataclass, replace
 
@@ -57,6 +61,11 @@ class Life:
     # The last look showed the light back, too soon after the restore to end the record on it. If the light is
     # off now, a person switched it off since, and there is nothing left to restore.
     seen_back: bool = False
+    # The film that dimmed the light is paused: (since when, for how many seconds at most). On every record of
+    # the room and of the rooms its automations dimmed, so a restart finds it with any of them.
+    paused: tuple | None = None
+    left_alone: bool = False  # a person changed it during this film
+    guessed: bool = False  # it could not be read before the dim, so its original level is the room's fallback
 
     def unsettled(self, now):
         return self.commanded_at is not None and 0 <= now - self.commanded_at < SETTLE_SECONDS
@@ -104,6 +113,12 @@ def commanded(record, life, reading, now, restoring_since=None):
         before.append((reading.brightness, reading.kelvin))
     return replace(life, restoring_since=restoring_since, restore_sent=restoring_since is not None, commanded_at=now,
                    undelivered=False, seen_back=False, before=tuple(dict.fromkeys(before)))
+
+
+def arrived(record, life, reading):
+    """The life of a dimmed light that is read again once it has settled. If it shows what the last command set,
+    a level from before that command is a person's choice from now on, and no longer a command that got lost."""
+    return replace(life, before=()) if _arrived(record, life, reading) else life
 
 
 def _arrived(record, life, reading):
@@ -165,6 +180,8 @@ def standing(record, life, reading, now):
         return UNREAD
     if not reading.on:
         return OFF
+    if life.left_alone:
+        return CHANGED
     unsettled = life.unsettled(now)
     late = unsettled and _may_be_late(record, life, reading)
     if life.restoring_since is not None and _shows_original(record, life, reading):

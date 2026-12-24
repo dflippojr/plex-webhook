@@ -824,18 +824,27 @@ class HassController:
             return entity_id
         return None
 
-    def _read_hub(self, light: dict, timeout: float) -> StateReading:
-        hub, entity_id = self._hub(), self._entity_id(light)
+    def _get_state(self, entity_id: str | None, timeout: float):
+        """The hub's state object for one entity, or None without one."""
+        hub = self._hub()
         if hub is None or entity_id is None:
-            return StateReading.failed()
+            return None
         import requests
 
         url, token = hub
         response = requests.get(f"{url}/api/states/{entity_id}", headers={"Authorization": f"Bearer {token}"},
                                 timeout=timeout, allow_redirects=False)
-        if response.status_code != 200:
-            return StateReading.failed()
-        return self._reading(response.json(), entity_id)
+        return response.json() if response.status_code == 200 else None
+
+    def _read_hub(self, light: dict, timeout: float) -> StateReading:
+        entity_id = self._entity_id(light)
+        return self._reading(self._get_state(entity_id, timeout), entity_id)
+
+    def sun_is_up(self, timeout: float) -> bool | None:
+        """The hub's ``sun.sun``: True above the horizon, False below it, None when it says neither. May raise."""
+        body = self._get_state("sun.sun", timeout)
+        state = body.get("state") if isinstance(body, dict) else None
+        return {"above_horizon": True, "below_horizon": False}.get(state) if isinstance(state, str) else None
 
     @staticmethod
     def _reading(body, entity_id=None) -> StateReading:
@@ -952,6 +961,7 @@ class FakeController:
         self.record_path = Path(record_path) if record_path is not None else None
         self.commands = []
         self._states = {}
+        self.sun_up = None  # what sun_is_up answers; a test sets it
         self._kelvins = {}  # lights given a colour temperature; a test sets one to make a light support it
         self._lock = threading.Lock()
 
@@ -984,6 +994,9 @@ class FakeController:
         attempt = Attempt("none", "unconfirmed", "result_unconfirmed")
         return LightResult(brand, light.get("id"), "none", "none", attempt.outcome, attempt.reason, (), (attempt,))
 
+    def sun_is_up(self, timeout: float) -> bool | None:
+        return self.sun_up
+
     def _write(self, command: dict) -> None:
         if self.record_path is None:
             return
@@ -1014,6 +1027,9 @@ class DryRunController:
             before = shown = real
         self._rehearsal[FakeController._key(light)] = before, shown
         return shown
+
+    def sun_is_up(self, timeout: float) -> bool | None:
+        return self._controller.sun_is_up(timeout)
 
     def apply(self, action: str, light: dict, brightness: int | None = None, turn_on: bool = True,
               kelvin: int | None = None) -> LightResult:
@@ -1102,6 +1118,15 @@ def read_state(light: dict, timeout: float | None = None) -> StateReading:
     except Exception:
         return StateReading.failed()
     return reading if isinstance(reading, StateReading) else StateReading.failed()
+
+
+def sun_is_up() -> bool | None:
+    """Whether the hub says the sun is up; None when there is no hub, or it does not say so in time. Never raises."""
+    try:
+        return get_controller("hass").sun_is_up(STATE_READ_TIMEOUT_S)
+    except Exception:
+        logger.info("reason=state_read_failed brand=hass operation=sun_is_up")
+        return None
 
 
 def apply_action(action: str, lights: list, brightness=None, turn_on: bool = True, kelvin=None) -> list:

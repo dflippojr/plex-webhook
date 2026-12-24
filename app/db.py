@@ -102,6 +102,9 @@ LIGHT_FIELDS = ("brand", "id", "name", "model", "switch_dp", "brightness_dp")
 _RECORDS = ("light_restore_records r LEFT JOIN light_restore_details d "
             "ON d.room = r.room AND d.light_id = r.light_id AND d.recorded_at = r.recorded_at "
             "LEFT JOIN light_restore_life l ON l.light_id = r.light_id AND l.recorded_at = r.recorded_at")
+# What a pause level adds to a record's life. It is kept inside the ``light`` text, so it needs no migration,
+# and an earlier release ignores it.
+_FILM = "film"
 _RECORD_TABLES = ("light_restore_records", "light_restore_details", "light_restore_life")
 
 
@@ -138,7 +141,9 @@ class RestoreRecords:
                            restore_kelvin=None, dim_kelvin=None, life=Life()):
         """Store the light's one record under ``room``, replacing any earlier one; ``was_off`` as above."""
         now = utc_now()
-        config = json.dumps({key: light[key] for key in LIGHT_FIELDS if key in light} if light else {"id": light_id})
+        config = {key: light[key] for key in LIGHT_FIELDS if key in light} if light else {"id": light_id}
+        film = {key: value for key in ("paused", "left_alone", "guessed") if (value := getattr(life, key))}
+        config = json.dumps({**config, _FILM: film} if film else config)
         with WRITE_LOCK, closing(self._connect()) as conn, conn:
             self._delete(conn, light_id)
             conn.execute("INSERT INTO light_restore_records VALUES (?, ?, ?, ?, ?, ?)",
@@ -160,16 +165,20 @@ class RestoreRecords:
         """
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT l.restoring_since, l.restore_sent, l.commanded_at, l.undelivered, l.before, "
-                               "l.dimmed_at, l.off_since, l.seen_back, r.recorded_at, r.was_off "
+                               "l.dimmed_at, l.off_since, l.seen_back, r.recorded_at, r.was_off, d.light "
                                f"FROM {_RECORDS} WHERE r.light_id = ?", (light_id,)).fetchone()
         if row is None:
             return Life()
-        since, sent, commanded_at, undelivered, before, dimmed_at, off_since, seen_back, recorded_at, was_off = row
+        *life, recorded_at, was_off, light = row
+        since, sent, commanded_at, undelivered, before, dimmed_at, off_since, seen_back = life
+        film = json.loads(light or "{}").get(_FILM, {})
+        paused = film.get("paused")
         if dimmed_at is None:
             dimmed_at = datetime.fromisoformat(recorded_at).timestamp()
             off_since = dimmed_at if was_off else off_since
         return Life(since, bool(sent), commanded_at, bool(undelivered),
-                    tuple(tuple(state) for state in json.loads(before or "[]")), dimmed_at, off_since, bool(seen_back))
+                    tuple(tuple(state) for state in json.loads(before or "[]")), dimmed_at, off_since, bool(seen_back),
+                    tuple(paused) if paused else None, film.get("left_alone", False), film.get("guessed", False))
 
     def set_commanded(self, light_ids, at, undelivered=()):
         """The commands for these lights ended at ``at``; those in ``undelivered`` are known to have failed."""
@@ -211,7 +220,22 @@ class RestoreRecords:
         for room, light_id, light, is_restoring in rows:
             if restoring is not None and restoring != bool(is_restoring):
                 continue
-            found.setdefault(room, []).append(json.loads(light) if light else {"id": light_id})
+            light = json.loads(light) if light else {"id": light_id}
+            light.pop(_FILM, None)
+            found.setdefault(room, []).append(light)
+        return found
+
+    def pauses(self):
+        """room -> (since when, for how many seconds at most) its film is paused at the pause level.
+
+        A room that an automation dimmed is paused with the room that triggered it.
+        """
+        owners, found = self.automation_owners(), {}
+        for room, room_lights in self.recorded_lights(restoring=False).items():
+            for light in room_lights:
+                paused = self.life(light["id"]).paused
+                if paused:
+                    found[owners.get(room, room)] = paused
         return found
 
     def move_room(self, room, new_room):
@@ -239,14 +263,25 @@ class RestoreRecords:
             for table in (*_RECORD_TABLES, "automation_room_owners", "room_players"):
                 conn.execute(f"DELETE FROM {table}")
 
-    def set_automation_owner(self, target_room, trigger_room):
-        """The latest dim owns the target's pending restore; own playback clears ownership."""
+    def set_automation_owner(self, target_room, trigger_room, paused=None):
+        """The latest dim owns the target's pending restore; own playback clears ownership.
+
+        The room's film is ``paused`` from now on (see ``pauses``), or by default it is not.
+        """
         with WRITE_LOCK, closing(self._connect()) as conn, conn:
             if trigger_room is None:
                 conn.execute("DELETE FROM automation_room_owners WHERE target_room = ?", (target_room,))
             else:
                 conn.execute("INSERT OR REPLACE INTO automation_room_owners VALUES (?, ?)",
                              (target_room, trigger_room))
+            # The records of the room and of the rooms its automations dimmed.
+            update = "UPDATE light_restore_details SET light = {} WHERE {} AND (room = ? OR room IN " \
+                     "(SELECT target_room FROM automation_room_owners WHERE trigger_room = ?))"
+            path, rooms = f"$.{_FILM}.paused", (target_room, target_room)
+            conn.execute(update.format("json_remove(light, ?)", "json_type(light, ?) IS NOT NULL"), (path, path, *rooms))
+            if paused:
+                conn.execute(update.format("json_insert(light, ?, json('{}'))", "1"), (f"$.{_FILM}", *rooms))
+                conn.execute(update.format("json_set(light, ?, json(?))", "1"), (path, json.dumps(paused), *rooms))
 
     def automation_owner(self, target_room):
         """The trigger room that owns the target's pending automatic restore, or None."""
