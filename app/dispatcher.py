@@ -1002,6 +1002,7 @@ class PlaybackState:
                 self._report(context, room_key, "dim", action_id, results)
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=look_again")
+            self._settle(room_key, unsure, last_wait)
 
     def _remember(self, room_key, light, was_off, record, life):
         self.records.put_restore_record(
