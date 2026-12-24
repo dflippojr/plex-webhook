@@ -205,6 +205,8 @@ class PlaybackState:
         self._failures: dict[tuple, tuple[float, float]] = {}
         # What a restart left in the database and could not be read yet: "records", "players".
         self._unloaded: set[str] = set()
+        # Rooms with an event since the start, while that is so: what they do now, a late read does not know.
+        self._heard: set[str] = set()
         # light id -> (clock time to look again whether its restore arrived, the wait until then if it failed).
         self._retries: dict[str, tuple[float, float]] = {}
         # Rooms whose film is paused at the room's pause level, with an expiry at its limit -> whether this
@@ -259,7 +261,7 @@ class PlaybackState:
             self.pending_rooms.update(dimmed | sources)
             self._owed |= dimmed - owners.keys() | sources
             for room_key, (since, limit) in pauses.items():
-                if not self._occupied(room_key):
+                if not self._occupied(room_key) and room_key not in self._heard:
                     self._paused[room_key] = False
                     self._expiries[room_key] = now + min(max(since + limit - wall, 0), limit), True
             for room_key in dimmed:
@@ -330,6 +332,8 @@ class PlaybackState:
             was_pending = room_key in self.pending_rooms
             self.active_clients.pop(room_key, None)
             expiries = [due for due in (self._expiries.get(room_key), self._expiries.get(heir)) if due]
+            if heir in self._heard:  # read late, and the renamed room has had its stop or play since
+                self._paused.pop(room_key, None)
             for state in (self._paused, self._suns, self._settling) if heir else ():
                 if room_key in state:
                     state.setdefault(heir, state.pop(room_key))
@@ -351,6 +355,7 @@ class PlaybackState:
             # On the worker, so it follows every dim that was queued under the old key. No queue key:
             # a second reload must not replace the first one's move.
             self.queue.submit(*work, on_drop=lambda reason, deadline=None, room=room_key: self._restore_dropped(room, reason))
+        self._heard.clear()
 
     def _end_moved_plays(self, players, context_factory):
         """A room that stays, but whose player now belongs to another room, will see no stop: restore it now."""
@@ -543,6 +548,8 @@ class PlaybackState:
                 logger.debug("event=%s media type not in the room's dim_media_types, ignoring", event)
                 return
 
+            if self._unloaded:
+                self._heard.add(room_key)
             active = self.active_clients.setdefault(room_key, {})
             was_active = len(active) > 0
 
