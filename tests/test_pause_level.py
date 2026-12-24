@@ -441,6 +441,24 @@ def test_a_look_that_comes_after_the_stop_does_nothing(house, start, lamp):  # n
     assert levels(house) == [20, 80]
 
 
+@pytest.mark.parametrize("event, before, after", [("media.pause", 20, 50), ("media.resume", 50, 20)])
+def test_a_look_that_fails_is_made_again(house, start, lamp, monkeypatch, event, before, after):  # noqa: F811
+    """One database error must not cost a slow lamp the level it is waiting for."""
+    service = start(DEN)
+    send(service, "media.play")
+    if event == "media.resume":
+        later(service, house, MINUTE)
+        send(service, "media.pause")
+    lamp.reported, lamp.report_at = (True, 35, None), house.now + 5  # between the two levels
+    send(service, event)
+    with monkeypatch.context() as patch:
+        failing(patch, "life")
+        later(service, house, 30)
+    assert lamp.level == before
+    later(service, house, 3 * MINUTE)
+    assert lamp.level == after
+
+
 # --- who ends a pause -------------------------------------------------------------------------------------------
 
 
