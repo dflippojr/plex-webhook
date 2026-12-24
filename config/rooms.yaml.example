@@ -33,6 +33,15 @@
 # A play/resume of any other type, or with no type, leaves the lights alone;
 # pause/stop always restores. Omit or leave null to dim for every type.
 #
+# Optional per room: `pause_brightness_percent` (integer 1-100, not below the dim
+# level): on a pause the lights rise to this level instead of all the way, never
+# above what they were; a resume dims them again. A stop, or a pause longer than
+# `pause_limit_minutes` (integer 1-1440, default 10), restores them fully.
+#
+# Optional per room: `dim_only_after_sunset` (true or false, default false): ask
+# the Home Assistant hub's `sun.sun` entity at each play, and do not dim while the
+# sun is up. When the hub does not say, or there is none, the room dims.
+#
 # Optional per Tuya light: `switch_dp` (default 1) and `brightness_dp` (default
 # 3). These data points are unverified on real hardware (issue #4).
 #
@@ -54,6 +63,9 @@ rooms:
     dim_brightness_percent: 20
     restore_brightness_percent: 100
     # dim_color_temp_kelvin: 2200       # optional; warm the lights as well
+    # pause_brightness_percent: 50      # optional; a gentler level while the film is paused
+    # pause_limit_minutes: 10           # optional; then the full restore
+    # dim_only_after_sunset: true       # optional; needs a Home Assistant hub
     dim_media_types: [movie, episode]   # optional; music or photos on this player won't dim
     plex_clients:
       - title: "TODO: e.g. Living Room Apple TV"

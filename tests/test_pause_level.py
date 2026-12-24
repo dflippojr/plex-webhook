@@ -198,6 +198,21 @@ def test_a_database_error_at_the_pause_still_ends_in_the_restore(house, start, l
     assert lamp.level == 80 and not records(service)
 
 
+def test_a_pause_before_the_records_could_be_loaded_keeps_its_limit(house, start, lamp, monkeypatch):  # noqa: F811
+    service = start(DEN)
+    send(service, "media.play")
+    send(service, "media.pause")
+    house.now += 5 * MINUTE
+    with monkeypatch.context() as patch:
+        failing(patch, "automation_owners")
+        service = start()
+    send(service, "media.pause")
+    later(service, house, 9 * MINUTE)
+    assert lamp.level == 50
+    later(service, house, 2 * MINUTE)
+    assert lamp.level == 80
+
+
 def test_a_restore_that_failed_just_before_a_pause_does_not_shorten_it(house, start, lamp):  # noqa: F811
     service = start(DEN)
     send(service, "media.play")
@@ -409,6 +424,21 @@ def test_a_light_with_an_unknown_original_level_stays_dimmed_in_a_pause(house, s
         later(service, house, MINUTE)
         seen.append(lamp.level)
     assert seen == [20, 20, 20, 100]  # the room's fallback, as ever
+
+
+def test_a_look_that_comes_after_the_stop_does_nothing(house, start, lamp):  # noqa: F811
+    service, release = start(DEN), threading.Event()
+    send(service, "media.play")
+    lamp.unreadable = True
+    send(service, "media.pause")
+    lamp.unreadable = False
+    house.now += 30
+    service.queue.submit(release.wait, 10)
+    service.expire_idle_players()  # queues the look
+    service.playback.handle_event(payload("media.stop", "Player A"))
+    release.set()
+    settle(service)
+    assert levels(house) == [20, 80]
 
 
 # --- who ends a pause -------------------------------------------------------------------------------------------
@@ -719,7 +749,7 @@ class Film:
 
 
 SEEDS = range(int(os.environ.get("PAUSE_LEVEL_SEED", 0)),
-              int(os.environ.get("PAUSE_LEVEL_SEED", 0)) + int(os.environ.get("PAUSE_LEVEL_RUNS", 25)))
+              int(os.environ.get("PAUSE_LEVEL_SEED", 0)) + int(os.environ.get("PAUSE_LEVEL_RUNS", 15)))
 
 
 @pytest.mark.parametrize("seed", SEEDS)

@@ -12,7 +12,6 @@ Phases 1–3 are built. Open work is tracked as GitHub issues, mirrored from
 - [#189](https://github.com/dflippojr/plex-webhook/issues/189) remove the legacy `events.jsonl` pruning code one release after #183 stopped writing the log
 - prune stored events and audit rows without stopping the service, now that the database runs in WAL mode (backlog `online-retention`, not filed yet)
 - delete the light tolerance code and the test-only functions, after #184 declared the controller contract (backlog `light-controller-cleanup`, not filed yet)
-- dim only after sunset, and to a gentler level on pause than on stop (backlog `dim-sunset-and-pause-level`, not filed yet)
 - remove the Govee and Tuya controllers once the #2 exit test has passed through the Home Assistant hub (#181 stage 3, backlog `remove-device-controllers`, not filed yet)
 
 The next planned steps are those three hardware checks; they need the owner's devices
@@ -380,7 +379,13 @@ rooms:
     restore_brightness_percent: 100     # optional, integer 1-100, default 100 (fallback only)
     dim_color_temp_kelvin: 2200         # optional, integer 1000-6500, omit to leave colours alone
     dim_media_types: [movie, episode]   # optional, omit (or null) to dim for every media type
+    pause_brightness_percent: 50        # optional, integer 1-100, not below the dim level; omit for a full restore on pause
+    pause_limit_minutes: 10             # optional, integer 1-1440, default 10; only with a pause level
+    dim_only_after_sunset: true         # optional, true or false (the default); needs a Home Assistant hub
 ```
+
+The last three are explained under
+[A gentler level on pause, and dimming only after sunset](#a-gentler-level-on-pause-and-dimming-only-after-sunset).
 
 **Dimming only for some media.** `dim_media_types` lists the Plex `Metadata.type`
 values that dim the room, matched trimmed and case-insensitive (Plex sends
@@ -452,7 +457,47 @@ check of the same room replaced it. Each call is audited as `lights.check` with 
 like the other admin routes); per-light values are not audited.
 
 Dispatch logic (`app/dispatcher.py`): the room's player starting triggers a `dim`
-action for the room's lights; pause/stop triggers `restore`.
+action for the room's lights; pause/stop triggers `restore` (a pause does not in a room with
+a pause level, see the next section).
+
+### A gentler level on pause, and dimming only after sunset
+
+Two optional settings per room. Without them nothing changes.
+
+**`pause_brightness_percent`**: on a pause, the lights that the film dimmed rise to this
+level, so that people can find the kitchen, and a resume dims them again.
+
+- A light never gets brighter than it was before the film. One that was off stays off. A
+  dimmed colour temperature stays warm until the full restore.
+- A stop ends in the normal full restore. So does a pause longer than `pause_limit_minutes`
+  (default 10). The limit counts from the pause, also when the service restarts meanwhile. A
+  resume after it dims the room as a new film does.
+- The room's `restore` automations fire at that full restore or at the stop, never at the
+  pause level. The rooms that its `dim` automations dimmed stay dimmed until then too, and
+  other rooms' automations skip a paused room as they skip a playing one.
+- A light that a person changes, in the film or in the pause, is left alone until the film
+  ends: a resume does not dim it and the stop does not restore it. One that may just be slow
+  to report is looked at again after 30 seconds or more, and then gets the level it missed.
+- A light whose level could not be read before the dim or at the pause stays dimmed in the
+  pause, since nobody knows how bright it may get, or whether a person changed it.
+- What it cannot tell: a light that a person sets back to the level it had before the last
+  pause or resume, within a minute of it, looks as if it had missed the command.
+
+**`dim_only_after_sunset: true`**: at each play and resume the service asks the Home
+Assistant hub (`HASS_URL` and `HASS_TOKEN`) for the state of its `sun.sun` entity.
+
+- *Sun up* (`above_horizon`): the room does not dim, its automations do not fire, and the
+  later pause or stop changes nothing. An automation of another room does not dim it either.
+  A film that did dim the room and is resumed in daylight ends in the full restore.
+- *Sun down* (`below_horizon`): the room dims as always.
+- *No hub, no such entity, any other state, an error, or no answer within
+  `LIGHT_READ_TIMEOUT_S`*: the room dims as always.
+- Nothing happens at sunset itself: a film that began in daylight dims the room at its next
+  resume.
+
+In the audit trail, going to the pause level is a `dim` request with that level. A play in
+daylight is summarized as `skipped/all_skipped`, and the log says `reason=sun_up`. A full
+restore at the limit logs `reason=pause_limit` and is audited on behalf of `playback-expiry`.
 
 ### Dry run: a rehearsal that changes nothing
 
