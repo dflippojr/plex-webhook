@@ -493,8 +493,8 @@ Assistant hub (`HASS_URL` and `HASS_TOKEN`) for the state of its `sun.sun` entit
   later pause or stop changes nothing. An automation of another room does not dim it either.
   The exception is what an earlier film dimmed and what is not restored yet: a film resumed in
   daylight ends in the full restore, with the `restore` automations. The same goes for a
-  restore that failed, or that a new play replaced while it waited in the queue: the daylight
-  play does it, or else its pause or stop.
+  restore that failed, also for one room only, or that a new play replaced while it waited in
+  the queue: the daylight play does it, or the background check, or else its pause or stop.
 - *Sun down* (`below_horizon`): the room dims as always.
 - *No hub, no such entity, any other state, an error, or no answer within
   `LIGHT_READ_TIMEOUT_S`*: the room dims as always.
