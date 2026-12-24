@@ -483,6 +483,80 @@ def test_a_look_that_fails_is_made_again(house, start, lamp, monkeypatch, event,
     assert lamp.level == after
 
 
+TWO = DEN.replace("[{brand: hass, id: light.a}]", "[{brand: hass, id: light.a}, {brand: hass, id: light.b}]")
+
+
+def resume_with_a_look_inside(service, house):  # noqa: F811
+    """The look of the pause comes due while the resume dims, so it runs right after that."""
+    apply = house.apply
+
+    def once(*args, **kwargs):
+        house.apply = apply
+        house.now = max(house.now, service.playback._settling["den"][0])
+        service.expire_idle_players()
+        return apply(*args, **kwargs)
+    house.apply = once
+    send(service, "media.resume")
+    assert house.apply == apply
+
+
+def test_an_older_look_does_not_forget_the_light_a_resume_waits_for(house, start, lamp):  # noqa: F811
+    service = start(TWO)
+    send(service, "media.play")
+    later(service, house, MINUTE)
+    send(service, "media.pause")
+    lamp.unreadable = True
+    resume_with_a_look_inside(service, house)
+    lamp.unreadable = False
+    assert (lamp.level, house.lamps["light.b"].level) == (50, 20)
+    later(service, house, 3 * MINUTE)
+    assert lamp.level == 20
+
+
+def test_an_older_look_does_not_put_off_the_one_a_resume_waits_for(house, start, lamp):  # noqa: F811
+    """Looks at a lamp that stays unreadable come ever later, but a resume starts anew."""
+    service = start(TWO)
+    send(service, "media.play")
+    later(service, house, MINUTE)
+    send(service, "media.pause")
+    lamp.unreadable = True
+    later(service, house, 7 * MINUTE)
+    resume_with_a_look_inside(service, house)
+    lamp.unreadable = False
+    later(service, house, 2 * MINUTE)
+    assert lamp.level == 20
+
+
+def test_a_look_that_dims_one_light_still_waits_for_the_other(house, start, lamp):  # noqa: F811
+    service, other = start(TWO), house.lamps["light.b"]
+    send(service, "media.play")
+    later(service, house, MINUTE)
+    send(service, "media.pause")
+    lamp.unreadable = other.unreadable = True
+    send(service, "media.resume")
+    lamp.unreadable = False
+    later(service, house, MINUTE)
+    assert (lamp.level, other.level) == (20, 50)
+    other.unreadable = False
+    later(service, house, 3 * MINUTE)
+    assert other.level == 20
+
+
+def test_a_light_that_a_newer_dim_reached_is_not_waited_for_any_more(house, start, lamp):  # noqa: F811
+    service = start(TWO)
+    send(service, "media.play")
+    later(service, house, MINUTE)
+    send(service, "media.pause")
+    lamp.unreadable = True
+    send(service, "media.resume")
+    lamp.unreadable = False
+    send(service, "media.pause")
+    send(service, "media.resume")
+    house.commands.clear()
+    later(service, house, 5 * MINUTE)
+    assert house.commands == [] and lamp.level == 20
+
+
 # --- who ends a pause -------------------------------------------------------------------------------------------
 
 
