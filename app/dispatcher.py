@@ -212,6 +212,10 @@ class PlaybackState:
         self._paused: dict[str, bool] = {}
         # room_key -> the sun at its latest play, if the room dims only after sunset.
         self._suns: dict[str, _Sun] = {}
+        # Rooms whose dim automations ran and whose restore automations have not run to their end since. Only the
+        # worker knows: an event cannot say whether the batch of the event before it ran, or was replaced in the
+        # queue, or failed. A play in daylight, or its stop, does what is still owed, and else nothing.
+        self._owed: set[str] = set()
         # Rooms with a pause level, some time after a dim: room_key -> (clock time to look whether it arrived,
         # the last wait, ids of the lights that were not commanded because a person may have changed them).
         self._settling: dict[str, tuple[float, float, frozenset]] = {}
@@ -253,6 +257,7 @@ class PlaybackState:
             now, wall = self.clock(), self.wall()
             idle = max(self.registry.playback_idle_seconds(), restore_life.RESTART_IDLE_SECONDS)
             self.pending_rooms.update(dimmed | sources)
+            self._owed |= dimmed - owners.keys() | sources
             for room_key, (since, limit) in pauses.items():
                 if not self._occupied(room_key):
                     self._paused[room_key] = False
@@ -378,6 +383,9 @@ class PlaybackState:
     def _move_room(self, room_key, heir):
         try:
             self.records.move_room(room_key, heir)
+            if room_key in self._owed:
+                self._owed.remove(room_key)
+                self._owed.add(heir)
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=move_room")
             self._try_again(room_key)
@@ -387,6 +395,7 @@ class PlaybackState:
         recorded. ``entries``: run its restore automations as well."""
         try:
             if room_key not in self.records.recorded_lights() and not self.records.automation_targets(room_key):
+                self._owed.discard(room_key)
                 return
             owner = self.records.automation_owner(room_key)
             with self._lock:
@@ -560,10 +569,11 @@ class PlaybackState:
             self._set_room_gauge(room_key, active)
 
             if not was_active and is_active:
-                film, last_sun = {}, self._suns.pop(room_key, None)
-                if room_key in self.pending_rooms:  # it is still dimmed: paused, or from before a restart
-                    paused = self._paused.pop(room_key, None) is not None
-                    film = {"goes_on": True, "resumes": paused or "pause" in settings, "last_sun": last_sun}
+                # It is still dimmed: paused, or from before a restart.
+                film = {"resumes": True} if room_key in self._paused or (
+                    room_key in self.pending_rooms and "pause" in settings) else {}
+                self._paused.pop(room_key, None)
+                self._suns.pop(room_key, None)
                 self.pending_rooms.add(room_key)
                 self._expiries.pop(room_key, None)
                 if "after_sunset" in settings:
@@ -588,36 +598,36 @@ class PlaybackState:
             elif not was_active and event in DEACTIVATE_EVENTS and self._retries:
                 self._submit_retry(audit_context, room_key)
 
-    def dispatch_lifecycle(self, room_key, action, context, with_entries=True, own=True, goes_on=False,
-                           resumes=False, last_sun=None):
+    def dispatch_lifecycle(self, room_key, action, context, with_entries=True, own=True, resumes=False):
         """Queue the room's action and its automations. ``with_entries=False`` only restores what the room's
-        automations dimmed; ``own=False`` leaves the room's own lights alone. ``goes_on``: this play finds the
-        room not restored since the last one, which had ``last_sun``; for ``resumes`` see ``_dim``."""
+        automations dimmed; ``own=False`` leaves the room's own lights alone. For ``resumes`` see ``_dim``."""
         sun = self._suns.get(room_key) if action == "dim" else self._suns.pop(room_key, None)
         if own:
             self.dispatch(room_key, action, context, sun=sun, resumes=resumes)
         registry = self.registry
-        # A film that dimmed the room and goes on in daylight ends for the lights: the room is restored.
-        ending = copy.deepcopy(registry.automations_for(room_key, "restore")) if goes_on and sun else None
         entries = copy.deepcopy(registry.automations_for(room_key, action)) if with_entries else []
+        # For a play in daylight, in case an earlier film's restore is still owed.
+        ending = copy.deepcopy(registry.automations_for(room_key, "restore")) if sun and action == "dim" else entries
         # Cleanup includes persisted targets, even if a reload removed their automation.
         snapshots = {room: (self._lights_snapshot(room), dict(registry.settings_for(room)))
                      for room in registry.rooms}
         blocked = {room for room in snapshots if self._occupied(room)}
         # Nothing is audited for automations until they run, so a dropped batch leaves no queued record.
         self.queue.submit(self._run_automations, room_key, action, entries, snapshots, blocked, context,
-                          sun, resumes, ending, last_sun, key=("automations", room_key),
+                          sun, resumes, ending, key=("automations", room_key),
                           on_drop=lambda reason, deadline=None: self._action_dropped(room_key, action, reason))
 
     def _run_automations(self, source, event, entries, snapshots, blocked, context, sun=None, resumes=False,
-                         ending=None, last_sun=None):
+                         ending=()):
         """Run on the same worker as playback actions; automation actions never emit triggers."""
         try:
             now = sun if sun and event == "dim" else _Sun()  # for a target that dims only after sunset
             if sun and sun.up():  # the room did not dim, so nothing follows from its play, nor from its stop
-                if ending is None or last_sun and last_sun.up():
+                if source not in self._owed:
                     return
-                event, entries = "restore", ending
+                event, entries = "restore", ending  # but an earlier film did, and its restore is still owed
+            if event == "dim":
+                self._owed.add(source)
             if event == "restore":
                 for target in sorted(self.records.automation_targets(source)):
                     self._automation_action(source, target, "restore", snapshots, blocked, context, now)
@@ -625,6 +635,8 @@ class PlaybackState:
                 # A restore trigger's explicit restore yields to a newer source's automation on the target.
                 self._automation_action(source, entry["target_room"], entry["action"], snapshots, blocked, context, now, resumes,
                                         yield_to_owner=event == "restore" and entry["action"] == "restore")
+            if event == "restore":
+                self._owed.discard(source)
             self._failures.pop(("automations", source), None)
         except Exception:
             logger.error("reason=dispatcher_action_failed operation=automation")
@@ -1197,8 +1209,8 @@ class PlaybackState:
         self.metrics.dispatch_actions.labels(room=room_key, action=action).inc()
 
     def _stay_light(self, room_key, action, room_lights, context, action_id, settings):
-        """The sun is up: no dim and no pause level. A play also puts back what an earlier dim has left."""
-        undo = action == "dim" and room_key in self.records.recorded_lights()
+        """The sun is up: no dim and no pause level. What an earlier dim has left is put back."""
+        undo = room_key in self.records.recorded_lights()
         logger.info("room=%s reason=sun_up", room_key)
         _summary(context, "skipped", "all_skipped", room_key, "dim", action_id)
         if undo:
